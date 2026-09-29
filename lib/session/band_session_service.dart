@@ -131,6 +131,8 @@ class BandSessionService {
   bool _currentPhaseHadValidVital = false;
   int _consecutiveFailedPhases = 0;
   Completer<void>? _historyReadCompleter;
+  bool _isBreathHardwareSupported = false;
+  Timer? _bpMeasureTimer;
 
   final List<double> _recentRrIntervals = [];
 
@@ -577,6 +579,7 @@ class BandSessionService {
           final mapped = rawRecords.map((e) => Map<String, dynamic>.from(e as Map)).toList();
           debugPrint('[BandSession] 📦 Received ${mapped.length} historical 5-minute vitals from band');
           onHistoryRecords?.call(mapped);
+          _seedLatestVitalsFromHistory(mapped);
         }
         break;
       case 'originHrvHistory':
@@ -586,6 +589,9 @@ class BandSessionService {
           final mapped = rawRecords.map((e) => Map<String, dynamic>.from(e as Map)).toList();
           debugPrint('[BandSession] 📦 Received ${mapped.length} auxiliary history items ($type) from band');
           onHistoryRecords?.call(mapped);
+          if (type == 'originSpo2History') {
+            _seedLatestVitalsFromHistory(mapped);
+          }
         }
         break;
       case 'originDataComplete':
@@ -629,6 +635,13 @@ class BandSessionService {
       debugPrint('[BandSession] Step 3: Enabling 24/7 background auto detection (SpO2, RR, Temp, BP, HRV)...');
       await _sdk.enableAutoDetectSettings();
       await Future<void>.delayed(const Duration(milliseconds: 600));
+
+      try {
+        _isBreathHardwareSupported = await _sdk.isBreathSupported();
+        debugPrint('[BandSession] Breath hardware supported: $_isBreathHardwareSupported');
+      } catch (_) {
+        _isBreathHardwareSupported = false;
+      }
 
       debugPrint('[BandSession] Step 4: Reading battery level...');
       await _sdk.readBattery();
@@ -682,6 +695,19 @@ class BandSessionService {
     debugPrint('[BandSession] ── INIT PHASE COMPLETE ──');
   }
 
+  void _pollAndEmitRr({bool force = false}) {
+    final published = _rrEngine.pollValidatedRr(force: force);
+    if (published != null) {
+      _lastRrTime = published.timestamp;
+      _emit(_state.copyWith(
+        respiratoryRate: published.respiratoryRate,
+        isRrValidated: published.isValidated,
+        rrConfidence: published.confidence,
+        rrSource: published.source,
+      ));
+    }
+  }
+
   List<_MeasurementPhase> _getPhases() {
     final phases = <_MeasurementPhase>[
       _MeasurementPhase(
@@ -692,13 +718,13 @@ class BandSessionService {
           await _sdk.stopDetectBP();
           await _sdk.stopDetectTemp();
           await _sdk.stopDetectPressure();
-          await _sdk.stopDetectBreath();
           await _sdk.stopDetectHeart();
           await Future.delayed(const Duration(milliseconds: 600));
           await _sdk.startDetectHeart();
         },
         stop: () async {
           await _sdk.stopDetectHeart();
+          _pollAndEmitRr();
         },
       ),
       _MeasurementPhase(
@@ -709,16 +735,19 @@ class BandSessionService {
           await _sdk.stopDetectBP();
           await _sdk.stopDetectTemp();
           await _sdk.stopDetectPressure();
-          await _sdk.stopDetectBreath();
           await _sdk.stopDetectSPO2();
           await Future.delayed(const Duration(milliseconds: 600));
           await _sdk.startDetectSPO2();
         },
         stop: () async {
           await _sdk.stopDetectSPO2();
+          _pollAndEmitRr();
         },
       ),
-      _MeasurementPhase(
+    ];
+
+    if (_isBreathHardwareSupported) {
+      phases.add(_MeasurementPhase(
         name: 'Respiration',
         duration: scheduleDurations.breathDuration,
         start: () async {
@@ -727,44 +756,41 @@ class BandSessionService {
           await _sdk.stopDetectBP();
           await _sdk.stopDetectTemp();
           await _sdk.stopDetectPressure();
-          await _sdk.stopDetectBreath();
           await Future.delayed(const Duration(milliseconds: 600));
           await _sdk.startDetectBreath();
         },
         stop: () async {
           await _sdk.stopDetectBreath();
-          final published = _rrEngine.pollValidatedRr(force: true);
-          if (published != null) {
-            _lastRrTime = published.timestamp;
-            _emit(_state.copyWith(
-              respiratoryRate: published.respiratoryRate,
-              isRrValidated: published.isValidated,
-              rrConfidence: published.confidence,
-              rrSource: published.source,
-            ));
-          }
+          _pollAndEmitRr(force: true);
         },
-      ),
-      _MeasurementPhase(
-        name: 'Temperature',
-        duration: scheduleDurations.tempDuration,
-        start: () async {
-          await _sdk.stopDetectHeart();
-          await _sdk.stopDetectSPO2();
-          await _sdk.stopDetectBP();
-          await _sdk.stopDetectPressure();
-          await _sdk.stopDetectBreath();
-          await _sdk.stopDetectTemp();
-          await Future.delayed(const Duration(milliseconds: 600));
-          await _sdk.startDetectTemp();
-        },
-        stop: () async {
-          await _sdk.stopDetectTemp();
-        },
-      ),
-    ];
+      ));
+    }
 
-    if (profileConfig.bpMode == BpMeasurementMode.nurseConfigurable) {
+    phases.add(_MeasurementPhase(
+      name: 'Temperature',
+      duration: scheduleDurations.tempDuration,
+      start: () async {
+        await _sdk.stopDetectHeart();
+        await _sdk.stopDetectSPO2();
+        await _sdk.stopDetectBP();
+        await _sdk.stopDetectPressure();
+        await _sdk.stopDetectTemp();
+        await Future.delayed(const Duration(milliseconds: 600));
+        await _sdk.startDetectTemp();
+      },
+      stop: () async {
+        await _sdk.stopDetectTemp();
+      },
+    ));
+
+    // Blood Pressure phase:
+    // - In Hospital RPM: always runs in rotation (nurse-configurable)
+    // - In Consumer: runs if BP is not yet measured (initial), or periodically every 6 cycles
+    final shouldIncludeBp = profileConfig.bpMode == BpMeasurementMode.nurseConfigurable ||
+        _state.systolic == null ||
+        (_cyclePhase > 0 && _cyclePhase % 6 == 0);
+
+    if (shouldIncludeBp) {
       phases.add(_MeasurementPhase(
         name: 'Blood Pressure',
         duration: scheduleDurations.bpDuration,
@@ -773,7 +799,6 @@ class BandSessionService {
           await _sdk.stopDetectSPO2();
           await _sdk.stopDetectTemp();
           await _sdk.stopDetectPressure();
-          await _sdk.stopDetectBreath();
           await _sdk.stopDetectBP();
           await Future.delayed(const Duration(milliseconds: 600));
           await _sdk.startDetectBP();
@@ -792,13 +817,13 @@ class BandSessionService {
         await _sdk.stopDetectSPO2();
         await _sdk.stopDetectBP();
         await _sdk.stopDetectTemp();
-        await _sdk.stopDetectBreath();
         await _sdk.stopDetectPressure();
         await Future.delayed(const Duration(milliseconds: 600));
         await _sdk.startDetectPressure();
       },
       stop: () async {
         await _sdk.stopDetectPressure();
+        _pollAndEmitRr();
       },
     ));
 
@@ -905,6 +930,8 @@ class BandSessionService {
     _hrIngestTimer?.cancel();
     _otherTimer?.cancel();
     _schedulerTimer?.cancel();
+    _bpMeasureTimer?.cancel();
+    _bpMeasureTimer = null;
     if (_historyReadCompleter != null && !_historyReadCompleter!.isCompleted) {
       _historyReadCompleter!.complete();
     }
@@ -953,8 +980,117 @@ class BandSessionService {
     }
   }
 
+  /// On-demand Blood Pressure measurement triggered by the user or algorithm.
+  Future<void> measureBloodPressure() async {
+    if (_state.connectionStatus != BleConnectionStatus.connected) return;
+
+    debugPrint('[BandSession] ⚡ Starting on-demand Blood Pressure Measurement');
+    _schedulerTimer?.cancel();
+    try {
+      await _sdk.stopDetectHeart();
+      await _sdk.stopDetectSPO2();
+      await _sdk.stopDetectTemp();
+      await _sdk.stopDetectPressure();
+      if (_isBreathHardwareSupported) {
+        await _sdk.stopDetectBreath();
+      }
+    } catch (_) {}
+    await Future.delayed(const Duration(milliseconds: 300));
+
+    _emit(_state.copyWith(
+      activePhase: 'Measuring BP...',
+    ));
+
+    await _sdk.startDetectBP();
+
+    _bpMeasureTimer?.cancel();
+    _bpMeasureTimer = Timer(const Duration(seconds: 50), () async {
+      await stopBloodPressure();
+    });
+  }
+
+  Future<void> stopBloodPressure() async {
+    debugPrint('[BandSession] 🛑 Stopping Blood Pressure Measurement');
+    _bpMeasureTimer?.cancel();
+    _bpMeasureTimer = null;
+    try {
+      await _sdk.stopDetectBP();
+    } catch (_) {}
+    _startScheduler();
+  }
+
+  /// Extracts latest valid readings from historical records to seed the current UI state.
+  void _seedLatestVitalsFromHistory(List<Map<String, dynamic>> records) {
+    if (records.isEmpty) return;
+
+    final sorted = List<Map<String, dynamic>>.from(records)
+      ..sort((a, b) => ((b['timestamp'] as num?) ?? 0).compareTo((a['timestamp'] as num?) ?? 0));
+
+    int? latestSys;
+    int? latestDia;
+    int? latestRr;
+    double? latestTemp;
+    int? latestSpo2;
+    int? latestHr;
+    int? latestStress;
+
+    for (final r in sorted) {
+      final sys = (r['bpSys'] as num?)?.toInt() ?? 0;
+      final dia = (r['bpDia'] as num?)?.toInt() ?? 0;
+      if (latestSys == null && sys >= 60 && dia >= 20) {
+        latestSys = sys;
+        latestDia = dia;
+      }
+
+      final rr = (r['respirationRate'] as num?)?.toInt() ?? 0;
+      if (latestRr == null && rr >= 8 && rr <= 45) {
+        latestRr = rr;
+      }
+
+      final temp = (r['tempC'] as num?)?.toDouble() ?? 0.0;
+      if (latestTemp == null && temp >= 30.0 && temp <= 45.0) {
+        latestTemp = temp;
+      }
+
+      final spo2 = (r['spo2'] as num?)?.toInt() ?? 0;
+      if (latestSpo2 == null && spo2 >= 70 && spo2 <= 100) {
+        latestSpo2 = spo2;
+      }
+
+      final hr = (r['hr'] as num?)?.toInt() ?? 0;
+      if (latestHr == null && hr >= 40 && hr <= 220) {
+        latestHr = hr;
+      }
+
+      final stress = (r['stress'] as num?)?.toInt() ?? 0;
+      if (latestStress == null && stress > 0 && stress <= 100) {
+        latestStress = stress;
+      }
+    }
+
+    if (latestRr != null) {
+      _rrEngine.addHardwareBreathRate(latestRr);
+    }
+
+    _emit(_state.copyWith(
+      systolic: _state.systolic ?? latestSys,
+      diastolic: _state.diastolic ?? latestDia,
+      respiratoryRate: (_state.respiratoryRate > 0) ? _state.respiratoryRate : (latestRr ?? _state.respiratoryRate),
+      isRrValidated: (_state.respiratoryRate > 0) ? _state.isRrValidated : (latestRr != null),
+      rrConfidence: (_state.respiratoryRate > 0) ? _state.rrConfidence : (latestRr != null ? 0.85 : _state.rrConfidence),
+      rrSource: (_state.respiratoryRate > 0) ? _state.rrSource : (latestRr != null ? 'band_history' : _state.rrSource),
+      tempC: (_state.tempC > 0.0) ? _state.tempC : (latestTemp ?? _state.tempC),
+      spo2: (_state.spo2 > 0) ? _state.spo2 : (latestSpo2 ?? _state.spo2),
+      hr: (_state.hr > 0) ? _state.hr : (latestHr ?? _state.hr),
+      stress: _state.stress ?? latestStress,
+      isRemoved: false,
+    ));
+    debugPrint('[BandSession] 💡 Seeded vitals from history: BP=${latestSys ?? "--"}/${latestDia ?? "--"}, RR=${latestRr ?? "--"} rpm, Temp=${latestTemp ?? "--"}°C');
+  }
+
   void dispose() {
     disconnect();
+    _bpMeasureTimer?.cancel();
     _eventSub?.cancel();
     _controller.close();
   }

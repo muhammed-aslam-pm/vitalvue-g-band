@@ -12,6 +12,7 @@ import com.veepoo.protocol.model.datas.*
 import com.veepoo.protocol.model.settings.*
 import com.veepoo.protocol.model.enums.*
 import com.veepoo.protocol.util.VPLogger
+import com.veepoo.protocol.util.FunctionCheckUtil
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
@@ -289,7 +290,25 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
                 })
                 result.success(true)
             }
+            "isBreathSupported" -> {
+                val hasBreath = try {
+                    FunctionCheckUtil.getInstance(context).checkBreath()
+                } catch (e: Exception) {
+                    false
+                }
+                result.success(hasBreath)
+            }
             "startDetectBreath" -> {
+                val hasBreath = try {
+                    FunctionCheckUtil.getInstance(context).checkBreath()
+                } catch (e: Exception) {
+                    false
+                }
+                if (!hasBreath) {
+                    Log.i(TAG, "[startDetectBreath] Band does not support dedicated breath detection hardware, skipping to prevent unsupported toast")
+                    result.success(false)
+                    return
+                }
                 Log.i(TAG, "[startDetectBreath] Starting breath detection...")
                 VPOperateManager.getInstance().startDetectBreath(IBleWriteResponse { },
                 object : IBreathDataListener {
@@ -307,6 +326,15 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
                 result.success(true)
             }
             "stopDetectBreath" -> {
+                val hasBreath = try {
+                    FunctionCheckUtil.getInstance(context).checkBreath()
+                } catch (e: Exception) {
+                    false
+                }
+                if (!hasBreath) {
+                    result.success(true)
+                    return
+                }
                 Log.i(TAG, "[stopDetectBreath] Stopping breath detection...")
                 VPOperateManager.getInstance().stopDetectBreath(IBleWriteResponse { },
                 object : IBreathDataListener {

@@ -80,6 +80,22 @@ class BandMonitorBloc extends Bloc<BandMonitorEvent, BandMonitorState> {
         await _sdk.stopDetectEcg();
       }
     });
+    on<StartBpMeasurement>((event, emit) async {
+      final service = FlutterBackgroundService();
+      if (await service.isRunning()) {
+        service.invoke('startBp');
+      } else {
+        await _sdk.startDetectBP();
+      }
+    });
+    on<StopBpMeasurement>((event, emit) async {
+      final service = FlutterBackgroundService();
+      if (await service.isRunning()) {
+        service.invoke('stopBp');
+      } else {
+        await _sdk.stopDetectBP();
+      }
+    });
     // Internal events — handled inline with lambdas for brevity.
     on<_ScanResultReceived>((event, emit) {
       if (state is BandScanningState) {

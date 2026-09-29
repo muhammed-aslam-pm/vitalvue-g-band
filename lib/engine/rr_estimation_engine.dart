@@ -151,7 +151,7 @@ class RrEstimationEngine {
 
   /// Internal continuous estimation logic.
   void _calculateInternalRr(DateTime now) {
-    if (_recentBeats.length < 12) return;
+    if (_recentBeats.length < 8) return;
 
     final isMotion = isMotionArtifactPresent;
 
@@ -180,7 +180,7 @@ class RrEstimationEngine {
         .difference(_recentBeats.first.timestamp)
         .inSeconds;
 
-    if (windowDurationSec < 20) return;
+    if (windowDurationSec < 12) return;
 
     // Estimated respiratory rate in breaths per minute (cycles / windowSec * 60)
     final rawDerivedRr = (cycles * 60.0 / windowDurationSec).round();
@@ -255,15 +255,14 @@ class RrEstimationEngine {
         ? effectiveNow.difference(_lastPublishedTime!)
         : const Duration(days: 1);
 
-    if (!force && timeSinceLast < publicationInterval) {
+    final isInitialPublication = _lastPublishedResult == null;
+    if (!force && !isInitialPublication && timeSinceLast < publicationInterval) {
       return null;
     }
 
     if (_validatedEstimates.isEmpty) {
       // If hardware reading exists, publish that
-      if (_lastHardwareRrTime != null &&
-          effectiveNow.difference(_lastHardwareRrTime!).inMinutes < 10 &&
-          _lastKnownHardwareRr > 0) {
+      if (_lastKnownHardwareRr > 0) {
         final res = RrEstimationResult(
           respiratoryRate: _lastKnownHardwareRr,
           isValidated: true,

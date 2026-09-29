@@ -55,3 +55,15 @@ class StopEcgMeasurement extends BandMonitorEvent {
   @override
   List<Object?> get props => [];
 }
+
+class StartBpMeasurement extends BandMonitorEvent {
+  const StartBpMeasurement();
+  @override
+  List<Object?> get props => [];
+}
+
+class StopBpMeasurement extends BandMonitorEvent {
+  const StopBpMeasurement();
+  @override
+  List<Object?> get props => [];
+}

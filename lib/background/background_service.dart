@@ -1051,6 +1051,16 @@ void onStart(ServiceInstance service) async {
       await session?.stopEcgMeasurement();
     });
 
+    service.on('startBp').listen((event) async {
+      debugPrint('[Background] ⚡ Received startBp command');
+      await session?.measureBloodPressure();
+    });
+
+    service.on('stopBp').listen((event) async {
+      debugPrint('[Background] 🛑 Received stopBp command');
+      await session?.stopBloodPressure();
+    });
+
     session!.stateStream.listen((state) async {
       // Broadcast state back to UI
       service.invoke('vitals_update', {

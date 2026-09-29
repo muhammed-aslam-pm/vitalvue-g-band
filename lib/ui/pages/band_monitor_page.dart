@@ -175,14 +175,19 @@ class _BandMonitorPageState extends State<BandMonitorPage>
   Widget _buildAppBar(
       BuildContext context, BandMonitorState state, UserProfile? profile) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(24, 20, 24, 8),
+      padding: const EdgeInsets.fromLTRB(20, 16, 16, 6),
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
         children: [
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
               children: [
-                Row(
+                Wrap(
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 8,
+                  runSpacing: 4,
                   children: [
                     Text(
                       'VitalVue',
@@ -192,11 +197,9 @@ class _BandMonitorPageState extends State<BandMonitorPage>
                         fontWeight: FontWeight.w800,
                         letterSpacing: -0.5,
                       ),
-                      overflow: TextOverflow.ellipsis,
                     ),
-                    const SizedBox(width: 8),
                     Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                       decoration: BoxDecoration(
                         color: const Color(0xFF00BFA5).withValues(alpha: 0.15),
                         borderRadius: BorderRadius.circular(6),
@@ -205,46 +208,57 @@ class _BandMonitorPageState extends State<BandMonitorPage>
                         ),
                       ),
                       child: const Text(
-                        'Consumer Version',
+                        'Consumer Edition',
                         style: TextStyle(
                           color: Color(0xFF00BFA5),
-                          fontSize: 11,
+                          fontSize: 10,
                           fontWeight: FontWeight.w700,
                         ),
                       ),
                     ),
                   ],
                 ),
+                const SizedBox(height: 2),
                 Text(
                   'Continuous wellness & vitals tracking',
                   style: TextStyle(
                     color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.55),
-                    fontSize: 12,
+                    fontSize: 11,
                     fontWeight: FontWeight.w500,
                   ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                 ),
               ],
             ),
           ),
-          // Battery & connection chips
-          if (state is BandConnectedState) ...[
-            _WearingChip(isRemoved: state.vitals.isRemoved),
-            _BatteryChip(battery: state.vitals.battery),
-            const SizedBox(width: 8),
-          ],
-          _ConnectionChip(state: state),
           const SizedBox(width: 8),
-          // Profile button — always visible
-          if (profile != null)
-            IconButton(
-              onPressed: () {
-                Navigator.of(context).push(MaterialPageRoute(
-                  builder: (_) => ProfilePage(profile: profile),
-                ));
-              },
-              icon: Icon(Icons.person_rounded, color: Theme.of(context).colorScheme.onSurface),
-              tooltip: 'Profile',
-            ),
+          // Battery & connection chips
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (state is BandConnectedState) ...[
+                _BatteryChip(battery: state.vitals.battery),
+                const SizedBox(width: 6),
+              ],
+              _ConnectionChip(state: state),
+              if (profile != null) ...[
+                const SizedBox(width: 4),
+                IconButton(
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                  onPressed: () {
+                    Navigator.of(context).push(MaterialPageRoute(
+                      builder: (_) => ProfilePage(profile: profile),
+                    ));
+                  },
+                  icon: Icon(Icons.person_rounded,
+                      color: Theme.of(context).colorScheme.onSurface, size: 22),
+                  tooltip: 'Profile',
+                ),
+              ],
+            ],
+          ),
         ],
       ),
     );
@@ -458,10 +472,12 @@ class _BandMonitorPageState extends State<BandMonitorPage>
           icon: Icons.air_rounded,
           accentColor: const Color(0xFF00ACC1),
           subtitle: v.isRrValidated
-              ? 'Validated (${v.rrSource})'
+              ? (v.rrSource == 'band_history'
+                  ? 'Latest Band Sync'
+                  : 'Validated (${v.rrSource})')
               : (v.respiratoryRate > 0
                   ? 'Evaluating confidence...'
-                  : '15–30m / overnight'),
+                  : 'Derived: PPG + HRV + SpO₂'),
           isAlert: v.respiratoryRate > 0 && (v.respiratoryRate <= 8 || v.respiratoryRate >= 25),
           onTap: () => Navigator.of(context).push(MaterialPageRoute(
             builder: (_) => const VitalsDetailsPage(
@@ -501,8 +517,53 @@ class _BandMonitorPageState extends State<BandMonitorPage>
           unit: 'mmHg',
           icon: Icons.monitor_heart_rounded,
           accentColor: const Color(0xFF7C4DFF),
-          subtitle: 'On-demand & algorithm',
+          subtitle: v.activePhase.toLowerCase().contains('bp')
+              ? 'Measuring now…'
+              : 'On-demand & routine',
           isAlert: v.systolic != null && (v.systolic! <= 90 || v.systolic! >= 220),
+          trailing: InkWell(
+            borderRadius: BorderRadius.circular(10),
+            onTap: () {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(
+                  content: Text('Starting Blood Pressure measurement... Keep your arm still.'),
+                  duration: Duration(seconds: 3),
+                ),
+              );
+              context.read<BandMonitorBloc>().add(const StartBpMeasurement());
+            },
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+              decoration: BoxDecoration(
+                color: const Color(0xFF7C4DFF).withValues(alpha: 0.18),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: const Color(0xFF7C4DFF).withValues(alpha: 0.4),
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    v.activePhase.toLowerCase().contains('bp')
+                        ? Icons.sync_rounded
+                        : Icons.play_arrow_rounded,
+                    color: const Color(0xFF7C4DFF),
+                    size: 13,
+                  ),
+                  const SizedBox(width: 2),
+                  Text(
+                    v.activePhase.toLowerCase().contains('bp') ? 'Measuring' : 'Measure',
+                    style: const TextStyle(
+                      color: Color(0xFF7C4DFF),
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
           onTap: () => Navigator.of(context).push(MaterialPageRoute(
             builder: (_) => const VitalsDetailsPage(
               title: 'Blood Pressure (Systolic)',

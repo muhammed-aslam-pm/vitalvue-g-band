@@ -17,6 +17,7 @@ class VitalCard extends StatelessWidget {
     this.subtitle,
     this.isAlert = false,
     this.onTap,
+    this.trailing,
   });
 
   final String label;
@@ -27,6 +28,7 @@ class VitalCard extends StatelessWidget {
   final String? subtitle;
   final bool isAlert;
   final VoidCallback? onTap;
+  final Widget? trailing;
 
   @override
   Widget build(BuildContext context) {
@@ -81,6 +83,7 @@ class VitalCard extends StatelessWidget {
                     ),
                   ),
                 ),
+                if (trailing != null) trailing!,
               ],
             ),
             const Spacer(),
