@@ -39,6 +39,9 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
         context = flutterPluginBinding.applicationContext
         VPLogger.setDebug(false) // Disable verbose internal Bluetooth logging spam
         VPOperateManager.getInstance().init(context) // Initialize SDK
+        try {
+            VPOperateManager.getInstance().setShowFunctionNotSupportToast(false) // Suppress all "This feature is not supported" toasts
+        } catch (_: Exception) {}
         channel = MethodChannel(flutterPluginBinding.binaryMessenger, "veepoo_methods")
         channel.setMethodCallHandler(this)
 
@@ -292,7 +295,7 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
             }
             "isBreathSupported" -> {
                 val hasBreath = try {
-                    FunctionCheckUtil.getInstance(context).checkBreath()
+                    FunctionCheckUtil.getInstance(context).isSupportBreath()
                 } catch (e: Exception) {
                     false
                 }
@@ -300,7 +303,7 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
             }
             "startDetectBreath" -> {
                 val hasBreath = try {
-                    FunctionCheckUtil.getInstance(context).checkBreath()
+                    FunctionCheckUtil.getInstance(context).isSupportBreath()
                 } catch (e: Exception) {
                     false
                 }
@@ -327,7 +330,7 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
             }
             "stopDetectBreath" -> {
                 val hasBreath = try {
-                    FunctionCheckUtil.getInstance(context).checkBreath()
+                    FunctionCheckUtil.getInstance(context).isSupportBreath()
                 } catch (e: Exception) {
                     false
                 }
