@@ -18,8 +18,8 @@ class BandVitalsApi {
       _dio = dio;
     } else {
       _dio = Dio(BaseOptions(
-        connectTimeout: const Duration(seconds: 15),
-        receiveTimeout: const Duration(seconds: 20),
+        connectTimeout: const Duration(seconds: 35),
+        receiveTimeout: const Duration(seconds: 35),
         headers: {'Content-Type': 'application/json'},
       ));
       _dio.interceptors.add(LogInterceptor(
@@ -80,6 +80,7 @@ class BandVitalsApi {
       'temp_skin': tempSkin,
       'respiration_rate': respirationRate,
       'respiratory_rate': respirationRate,
+      'rr': respirationRate,
       'bp_systolic': bpSys,
       'bp_diastolic': bpDia,
       'hrv_score': hrv,

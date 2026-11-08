@@ -57,6 +57,8 @@ void main() {
       expect(payload['temp'], 36.5);
       expect(payload['temp_skin'], 34.2);
       expect(payload['respiration_rate'], 16);
+      expect(payload['respiratory_rate'], 16);
+      expect(payload['rr'], 16);
       expect(payload['bp_systolic'], 118);
       expect(payload['bp_diastolic'], 78);
       expect(payload['hrv_score'], 52);

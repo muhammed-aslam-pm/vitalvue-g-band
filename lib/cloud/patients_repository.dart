@@ -18,7 +18,7 @@ class PatientsRepository {
     required AuthInterceptor authInterceptor,
   }) : _baseUrl = baseUrl.endsWith('/') ? baseUrl : '$baseUrl/' {
     _dio = Dio(BaseOptions(
-      connectTimeout: const Duration(seconds: 15),
+      connectTimeout: const Duration(seconds: 30),
       receiveTimeout: const Duration(seconds: 30),
       headers: {'Content-Type': 'application/json'},
     ));
