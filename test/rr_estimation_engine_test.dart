@@ -85,10 +85,10 @@ void main() {
       expect(est3!.respiratoryRate, equals(17));
     });
 
-    test('Consumer profile enforces 20-min publication interval', () {
+    test('Consumer profile enforces 1-hour publication interval', () {
       final t0 = DateTime(2026, 9, 28, 12, 0, 0);
       final engine = RrEstimationEngine(
-        config: VitalVueProfileConfig.consumer(), // 20-min publish interval
+        config: VitalVueProfileConfig.consumer(), // 1-hour publish interval
       );
 
       engine.addHardwareBreathRate(15, timestamp: t0);
@@ -96,14 +96,14 @@ void main() {
       final est1 = engine.pollValidatedRr(now: t0);
       expect(est1, isNotNull);
 
-      // 10 minutes later is throttled in consumer mode
-      engine.addHardwareBreathRate(16, timestamp: t0.add(const Duration(minutes: 10)));
-      final est2 = engine.pollValidatedRr(now: t0.add(const Duration(minutes: 10)));
+      // 30 minutes later is throttled in consumer mode
+      engine.addHardwareBreathRate(16, timestamp: t0.add(const Duration(minutes: 30)));
+      final est2 = engine.pollValidatedRr(now: t0.add(const Duration(minutes: 30)));
       expect(est2, isNull);
 
-      // 21 minutes later is permitted
-      engine.addHardwareBreathRate(16, timestamp: t0.add(const Duration(minutes: 21)));
-      final est3 = engine.pollValidatedRr(now: t0.add(const Duration(minutes: 21)));
+      // 61 minutes later is permitted
+      engine.addHardwareBreathRate(16, timestamp: t0.add(const Duration(minutes: 61)));
+      final est3 = engine.pollValidatedRr(now: t0.add(const Duration(minutes: 61)));
       expect(est3, isNotNull);
     });
   });

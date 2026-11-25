@@ -190,7 +190,9 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
                 }, pwd, true)
             }
             "enableAutoDetectSettings" -> {
-                Log.i(TAG, "[enableAutoDetectSettings] Enabling 24/7 background SpO2, Respiration, Heart, BP, Temp & Stress monitoring...")
+                val isConsumer = call.argument<Boolean>("isConsumer") ?: false
+                val autoBp = call.argument<Boolean>("autoBp") ?: (!isConsumer)
+                Log.i(TAG, "[enableAutoDetectSettings] Configuring background auto detect (isConsumer=$isConsumer, autoBp=$autoBp)...")
                 
                 // 1. SpO2 & Respiration Auto Detect (All day / Night)
                 try {
@@ -208,9 +210,9 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
 
                 // 2. Custom Settings for Auto Detect (Heart, BP, Temp, HRV, Stress, SpO2)
                 try {
-                    val customSetting = CustomSetting(true, true, true, true, true).apply {
+                    val customSetting = CustomSetting(true, true, true, true, autoBp).apply {
                         setOpenAutoHeartDetect(true)
-                        setOpenAutoBpDetect(true)
+                        setOpenAutoBpDetect(autoBp)
                         setIsOpenSpo2hLowRemind(EFunctionStatus.SUPPORT_OPEN)
                         setIsOpenAutoHRV(EFunctionStatus.SUPPORT_OPEN)
                         setIsOpenAutoTemperatureDetect(EFunctionStatus.SUPPORT_OPEN)

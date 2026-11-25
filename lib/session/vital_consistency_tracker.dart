@@ -221,10 +221,11 @@ class VitalConsistencyTracker {
     required bool isConnected,
     required bool isRemoved,
     required Duration currentPhaseDuration,
+    bool isStandby = false,
   }) async {
-    if (!isConnected) {
-      // Disconnected: reset active phase timestamps so we don't flag false stalls while offline
-      if (_metrics.phaseStartedAt != null) {
+    if (!isConnected || isStandby) {
+      // Disconnected or Standby: reset active phase timestamps so we don't flag false stalls
+      if (_metrics.phaseStartedAt != null && !isStandby) {
         _metrics = _metrics.copyWith(phaseStartedAt: null, currentPhaseName: '');
       }
       return;
@@ -232,8 +233,11 @@ class VitalConsistencyTracker {
 
     final now = DateTime.now();
 
-    // 1. Detect Scheduler Phase Stall (Freeze)
-    if (_metrics.phaseStartedAt != null && _metrics.currentPhaseName.isNotEmpty) {
+    // 1. Detect Scheduler Phase Stall (Freeze) - ignore when in standby/resting
+    if (_metrics.phaseStartedAt != null &&
+        _metrics.currentPhaseName.isNotEmpty &&
+        !_metrics.currentPhaseName.toLowerCase().contains('standby') &&
+        !_metrics.currentPhaseName.toLowerCase().contains('resting')) {
       final elapsed = now.difference(_metrics.phaseStartedAt!);
       // Grace period: expected duration + 30 seconds
       final stallThreshold = currentPhaseDuration + const Duration(seconds: 30);

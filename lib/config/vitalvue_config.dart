@@ -47,6 +47,7 @@ class VitalVueProfileConfig {
   final Duration caloriesInterval;
   final Duration distanceInterval;
   final Duration personalBaselineInterval;
+  final Duration bpInterval;
   final BpMeasurementMode bpMode;
   final Duration ingestInterval;
 
@@ -70,6 +71,7 @@ class VitalVueProfileConfig {
     required this.caloriesInterval,
     required this.distanceInterval,
     required this.personalBaselineInterval,
+    this.bpInterval = const Duration(hours: 4),
     required this.bpMode,
     required this.ingestInterval,
     required this.hrDetectionDuration,
@@ -106,6 +108,7 @@ class VitalVueProfileConfig {
       caloriesInterval: Duration(minutes: 30),
       distanceInterval: Duration(minutes: 5),
       personalBaselineInterval: Duration(minutes: 10), // Recalculate baseline every 10 min
+      bpInterval: Duration(minutes: 5), // Continuous/rotation cycle
       bpMode: BpMeasurementMode.nurseConfigurable,
       ingestInterval: Duration(seconds: 60), // Clinical 1-min ingest
       hrDetectionDuration: Duration(seconds: 35),
@@ -118,21 +121,27 @@ class VitalVueProfileConfig {
   }
 
   /// Factory for Consumer configuration (optimized for battery & lifestyle).
+  ///
+  /// Measurement intervals:
+  /// - HR, HRV & SpO2: every 10 minutes
+  /// - Temperature & Respiratory Rate: every 1 hour
+  /// - Blood Pressure: every 4 hours (and on initial connect / on-demand)
   factory VitalVueProfileConfig.consumer() {
     return const VitalVueProfileConfig(
       mode: AppProfileMode.consumer,
-      hrInterval: Duration(minutes: 5),
-      hrvInterval: Duration(minutes: 15), // 5-15 min / mainly overnight
-      rrInterval: Duration(minutes: 20), // 15-30 min / overnight
-      spo2Interval: Duration(minutes: 20), // 15-30 min / overnight
-      tempInterval: Duration(minutes: 45), // 30-60 min
-      stressInterval: Duration(minutes: 20), // 15-30 min
+      hrInterval: Duration(minutes: 10),
+      hrvInterval: Duration(minutes: 10),
+      rrInterval: Duration(hours: 1),
+      spo2Interval: Duration(minutes: 10),
+      tempInterval: Duration(hours: 1),
+      stressInterval: Duration(minutes: 10),
       stepsInterval: Duration(minutes: 5),
       caloriesInterval: Duration(minutes: 30),
       distanceInterval: Duration(minutes: 10),
-      personalBaselineInterval: Duration(minutes: 45), // 30-60 min
+      personalBaselineInterval: Duration(hours: 1),
+      bpInterval: Duration(hours: 4),
       bpMode: BpMeasurementMode.userOrAlgorithm,
-      ingestInterval: Duration(minutes: 5), // 5-min routine cloud transmission
+      ingestInterval: Duration(minutes: 10), // 10-min routine cloud transmission
       hrDetectionDuration: Duration(seconds: 25),
       spo2DetectionDuration: Duration(seconds: 20),
       breathDetectionDuration: Duration(seconds: 20),

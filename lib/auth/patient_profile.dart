@@ -41,24 +41,24 @@ class PatientProfile {
 
   factory PatientProfile.fromJson(Map<String, dynamic> json) {
     return PatientProfile(
-      id: json['id'] as int,
-      userId: json['user_id'] as String? ?? '',
-      fullName: json['full_name'] as String? ?? '',
-      role: json['role'] as String? ?? 'patient',
-      organizationId: json['organization_id'] as int?,
-      phoneNumber: json['phone_number'] as String?,
+      id: (json['id'] as num).toInt(),
+      userId: json['user_id']?.toString() ?? '',
+      fullName: json['full_name']?.toString() ?? '',
+      role: json['role']?.toString() ?? 'patient',
+      organizationId: (json['organization_id'] as num?)?.toInt(),
+      phoneNumber: json['phone_number']?.toString(),
       age: (json['age'] as num?)?.toInt() ?? 30, // Fallback if missing
-      gender: json['gender'] as String? ?? 'Male',
+      gender: json['gender']?.toString() ?? 'Male',
       height: (json['height'] as num?)?.toInt() ?? 170, // Fallback for SDK
       weight: (json['weight'] as num?)?.toInt() ?? 70, // Fallback for SDK
-      bloodGroup: json['blood_group'] as String?,
-      altPhone: json['alt_phone'] as String?,
-      deviceId: json['device_id'] as String?,
-      nurseId: json['nurse_id'] as String?,
-      doctorName: json['doctor_name'] as String?,
-      roomNumber: json['room_number'] as String?,
-      wardName: json['ward_name'] as String?,
-      departmentName: json['department_name'] as String?,
+      bloodGroup: json['blood_group']?.toString(),
+      altPhone: json['alt_phone']?.toString(),
+      deviceId: json['device_id']?.toString(),
+      nurseId: json['nurse_id']?.toString(),
+      doctorName: json['doctor_name']?.toString(),
+      roomNumber: json['room_number']?.toString(),
+      wardName: json['ward_name']?.toString(),
+      departmentName: json['department_name']?.toString(),
     );
   }
 

@@ -165,8 +165,11 @@ class VeepooSdk {
     await _channel.invokeMethod<void>('readOriginData', {'day': day});
   }
 
-  Future<void> enableAutoDetectSettings() async {
-    await _channel.invokeMethod<void>('enableAutoDetectSettings');
+  Future<void> enableAutoDetectSettings({bool isConsumer = false, bool? autoBp}) async {
+    await _channel.invokeMethod<void>('enableAutoDetectSettings', {
+      'isConsumer': isConsumer,
+      if (autoBp != null) 'autoBp': autoBp,
+    });
   }
 
   Future<void> startDetectEcg() async {

@@ -17,6 +17,10 @@ class VitalsScheduleDurations {
     this.stressDuration = const Duration(seconds: 35),
     this.hrHrvDuration = const Duration(seconds: 35),
     this.ingestInterval = const Duration(seconds: 60),
+    this.hrInterval = const Duration(minutes: 10),
+    this.tempInterval = const Duration(hours: 1),
+    this.rrInterval = const Duration(hours: 1),
+    this.bpInterval = const Duration(hours: 4),
   });
 
   factory VitalsScheduleDurations.fromProfile(VitalVueProfileConfig config) {
@@ -28,6 +32,10 @@ class VitalsScheduleDurations {
       stressDuration: config.stressDetectionDuration,
       hrHrvDuration: config.hrDetectionDuration,
       ingestInterval: config.ingestInterval,
+      hrInterval: config.hrInterval,
+      tempInterval: config.tempInterval,
+      rrInterval: config.rrInterval,
+      bpInterval: config.bpInterval,
     );
   }
 
@@ -38,6 +46,10 @@ class VitalsScheduleDurations {
   final Duration stressDuration;
   final Duration hrHrvDuration;
   final Duration ingestInterval;
+  final Duration hrInterval;
+  final Duration tempInterval;
+  final Duration rrInterval;
+  final Duration bpInterval;
 }
 
 class BandSessionService {
@@ -78,13 +90,12 @@ class BandSessionService {
         _schedulerTimer?.cancel();
         _schedulerTimer = null;
         try {
-          final phases = _getPhases();
-          if (phases.isNotEmpty) {
-            final current = phases[_cyclePhase % phases.length];
+          if (_activePhases.isNotEmpty && _currentPhaseIndex < _activePhases.length) {
+            final current = _activePhases[_currentPhaseIndex];
             await current.stop();
           }
         } catch (_) {}
-        _cyclePhase++;
+        _currentPhaseIndex++;
         _runNextPhase();
       },
     );
@@ -133,6 +144,16 @@ class BandSessionService {
   Completer<void>? _historyReadCompleter;
   bool _isBreathHardwareSupported = false;
   Timer? _bpMeasureTimer;
+
+  // Battery-optimized scheduled round tracking (Consumer mode)
+  DateTime? _lastTempScheduledTime;
+  DateTime? _lastRrScheduledTime;
+  DateTime? _lastBpScheduledTime;
+  DateTime _roundStartTime = DateTime.now();
+  bool _isInitialCycle = true;
+  bool _isStandby = false;
+  List<_MeasurementPhase> _activePhases = [];
+  int _currentPhaseIndex = 0;
 
   final List<double> _recentRrIntervals = [];
 
@@ -225,22 +246,28 @@ class BandSessionService {
     final now = DateTime.now();
     final secondsSinceValidPulse = now.difference(_lastValidPulseTime).inSeconds;
 
-    // Full rotation takes ~165s. If no valid vitals (HR, SpO2, BP, Stress) received for > 270s (4.5 minutes / ~1.6 rotations), flag as removed
-    if (secondsSinceValidPulse > 270 && !_state.isRemoved) {
+    // In Hospital RPM: continuous rotation (~165s), watchdog triggers if > 270s (4.5 minutes).
+    // In Consumer: HR is sampled every 10 minutes. Watchdog allows up to 2.5 cycles (25 minutes)
+    // without valid pulse before flagging band removed.
+    final maxNoPulseSeconds = profileConfig.isHospital
+        ? 270
+        : (profileConfig.hrInterval.inSeconds * 2 + 300);
+
+    if (secondsSinceValidPulse > maxNoPulseSeconds && !_state.isRemoved) {
       debugPrint('[BandSession] ⚠️ WATCHDOG EXPIRED: No valid vitals for ${secondsSinceValidPulse}s. Flagging band as removed.');
       _confirmBandRemoved('watchdog_expired (${secondsSinceValidPulse}s no vitals)');
     }
 
     // 24/7 Vital Consistency & Anomaly Watchdog evaluation
-    final phases = _getPhases();
-    final currentDuration = phases.isNotEmpty
-        ? phases[_cyclePhase % phases.length].duration
+    final currentDuration = _activePhases.isNotEmpty && _currentPhaseIndex < _activePhases.length
+        ? _activePhases[_currentPhaseIndex].duration
         : const Duration(seconds: 35);
 
     _consistencyTracker.evaluateConsistency(
       isConnected: _state.connectionStatus == BleConnectionStatus.connected,
       isRemoved: _state.isRemoved,
       currentPhaseDuration: currentDuration,
+      isStandby: _isStandby,
     );
   }
 
@@ -633,7 +660,10 @@ class BandSessionService {
     
     try {
       debugPrint('[BandSession] Step 3: Enabling 24/7 background auto detection (SpO2, RR, Temp, BP, HRV)...');
-      await _sdk.enableAutoDetectSettings();
+      await _sdk.enableAutoDetectSettings(
+        isConsumer: profileConfig.isConsumer,
+        autoBp: profileConfig.isHospital,
+      );
       await Future<void>.delayed(const Duration(milliseconds: 600));
 
       try {
@@ -708,116 +738,103 @@ class BandSessionService {
     }
   }
 
-  List<_MeasurementPhase> _getPhases() {
-    final phases = <_MeasurementPhase>[
-      _MeasurementPhase(
-        name: 'Heart Rate & HRV',
-        duration: scheduleDurations.hrHrvDuration,
-        start: () async {
-          await _sdk.stopDetectSPO2();
-          await _sdk.stopDetectBP();
-          await _sdk.stopDetectTemp();
-          await _sdk.stopDetectPressure();
-          await _sdk.stopDetectHeart();
-          await Future.delayed(const Duration(milliseconds: 600));
-          await _sdk.startDetectHeart();
-        },
-        stop: () async {
-          await _sdk.stopDetectHeart();
-          _pollAndEmitRr();
-        },
-      ),
-      _MeasurementPhase(
-        name: 'SpO2',
-        duration: scheduleDurations.spo2Duration,
-        start: () async {
-          await _sdk.stopDetectHeart();
-          await _sdk.stopDetectBP();
-          await _sdk.stopDetectTemp();
-          await _sdk.stopDetectPressure();
-          await _sdk.stopDetectSPO2();
-          await Future.delayed(const Duration(milliseconds: 600));
-          await _sdk.startDetectSPO2();
-        },
-        stop: () async {
-          await _sdk.stopDetectSPO2();
-          _pollAndEmitRr();
-        },
-      ),
-    ];
+  Future<void> _stopAllSensors() async {
+    try {
+      await _sdk.stopDetectHeart();
+      await _sdk.stopDetectSPO2();
+      await _sdk.stopDetectBP();
+      await _sdk.stopDetectTemp();
+      await _sdk.stopDetectPressure();
+      if (_isBreathHardwareSupported) {
+        await _sdk.stopDetectBreath();
+      }
+    } catch (_) {}
+  }
 
-    if (_isBreathHardwareSupported) {
-      phases.add(_MeasurementPhase(
-        name: 'Respiration',
-        duration: scheduleDurations.breathDuration,
-        start: () async {
-          await _sdk.stopDetectHeart();
-          await _sdk.stopDetectSPO2();
-          await _sdk.stopDetectBP();
-          await _sdk.stopDetectTemp();
-          await _sdk.stopDetectPressure();
-          await Future.delayed(const Duration(milliseconds: 600));
-          await _sdk.startDetectBreath();
-        },
-        stop: () async {
-          await _sdk.stopDetectBreath();
-          _pollAndEmitRr(force: true);
-        },
-      ));
-    }
+  _MeasurementPhase _buildHrPhase() {
+    return _MeasurementPhase(
+      name: 'Heart Rate & HRV',
+      duration: scheduleDurations.hrHrvDuration,
+      start: () async {
+        await _stopAllSensors();
+        await Future.delayed(const Duration(milliseconds: 600));
+        await _sdk.startDetectHeart();
+      },
+      stop: () async {
+        await _sdk.stopDetectHeart();
+        _pollAndEmitRr();
+      },
+    );
+  }
 
-    phases.add(_MeasurementPhase(
+  _MeasurementPhase _buildSpo2Phase() {
+    return _MeasurementPhase(
+      name: 'SpO2',
+      duration: scheduleDurations.spo2Duration,
+      start: () async {
+        await _stopAllSensors();
+        await Future.delayed(const Duration(milliseconds: 600));
+        await _sdk.startDetectSPO2();
+      },
+      stop: () async {
+        await _sdk.stopDetectSPO2();
+        _pollAndEmitRr();
+      },
+    );
+  }
+
+  _MeasurementPhase _buildBreathPhase() {
+    return _MeasurementPhase(
+      name: 'Respiration',
+      duration: scheduleDurations.breathDuration,
+      start: () async {
+        await _stopAllSensors();
+        await Future.delayed(const Duration(milliseconds: 600));
+        await _sdk.startDetectBreath();
+      },
+      stop: () async {
+        await _sdk.stopDetectBreath();
+        _pollAndEmitRr(force: true);
+      },
+    );
+  }
+
+  _MeasurementPhase _buildTempPhase() {
+    return _MeasurementPhase(
       name: 'Temperature',
       duration: scheduleDurations.tempDuration,
       start: () async {
-        await _sdk.stopDetectHeart();
-        await _sdk.stopDetectSPO2();
-        await _sdk.stopDetectBP();
-        await _sdk.stopDetectPressure();
-        await _sdk.stopDetectTemp();
+        await _stopAllSensors();
         await Future.delayed(const Duration(milliseconds: 600));
         await _sdk.startDetectTemp();
       },
       stop: () async {
         await _sdk.stopDetectTemp();
       },
-    ));
+    );
+  }
 
-    // Blood Pressure phase:
-    // - In Hospital RPM: always runs in rotation (nurse-configurable)
-    // - In Consumer: runs if BP is not yet measured (initial), or periodically every 6 cycles
-    final shouldIncludeBp = profileConfig.bpMode == BpMeasurementMode.nurseConfigurable ||
-        _state.systolic == null ||
-        (_cyclePhase > 0 && _cyclePhase % 6 == 0);
+  _MeasurementPhase _buildBpPhase() {
+    return _MeasurementPhase(
+      name: 'Blood Pressure',
+      duration: scheduleDurations.bpDuration,
+      start: () async {
+        await _stopAllSensors();
+        await Future.delayed(const Duration(milliseconds: 600));
+        await _sdk.startDetectBP();
+      },
+      stop: () async {
+        await _sdk.stopDetectBP();
+      },
+    );
+  }
 
-    if (shouldIncludeBp) {
-      phases.add(_MeasurementPhase(
-        name: 'Blood Pressure',
-        duration: scheduleDurations.bpDuration,
-        start: () async {
-          await _sdk.stopDetectHeart();
-          await _sdk.stopDetectSPO2();
-          await _sdk.stopDetectTemp();
-          await _sdk.stopDetectPressure();
-          await _sdk.stopDetectBP();
-          await Future.delayed(const Duration(milliseconds: 600));
-          await _sdk.startDetectBP();
-        },
-        stop: () async {
-          await _sdk.stopDetectBP();
-        },
-      ));
-    }
-
-    phases.add(_MeasurementPhase(
+  _MeasurementPhase _buildStressPhase() {
+    return _MeasurementPhase(
       name: 'Stress',
       duration: scheduleDurations.stressDuration,
       start: () async {
-        await _sdk.stopDetectHeart();
-        await _sdk.stopDetectSPO2();
-        await _sdk.stopDetectBP();
-        await _sdk.stopDetectTemp();
-        await _sdk.stopDetectPressure();
+        await _stopAllSensors();
         await Future.delayed(const Duration(milliseconds: 600));
         await _sdk.startDetectPressure();
       },
@@ -825,28 +842,117 @@ class BandSessionService {
         await _sdk.stopDetectPressure();
         _pollAndEmitRr();
       },
-    ));
+    );
+  }
+
+  List<_MeasurementPhase> _buildPhasesForCurrentRound() {
+    final now = DateTime.now();
+
+    // In Hospital RPM mode: continuous rotation of all parameters
+    if (profileConfig.isHospital) {
+      final phases = <_MeasurementPhase>[
+        _buildHrPhase(),
+        _buildSpo2Phase(),
+      ];
+      if (_isBreathHardwareSupported) {
+        phases.add(_buildBreathPhase());
+      }
+      phases.add(_buildTempPhase());
+      phases.add(_buildBpPhase());
+      phases.add(_buildStressPhase());
+      return phases;
+    }
+
+    // In Consumer mode:
+    // 1. Initial Round on Connect: Measure ALL vitals to establish a complete verified baseline immediately
+    if (_isInitialCycle) {
+      debugPrint('[BandSession] ⚡ Initial Round: Measuring ALL vitals (HR, SpO2, RR, Temp, BP, Stress) with least time possible...');
+      final phases = <_MeasurementPhase>[
+        _buildHrPhase(),
+        _buildSpo2Phase(),
+      ];
+      if (_isBreathHardwareSupported) {
+        phases.add(_buildBreathPhase());
+      }
+      phases.add(_buildTempPhase());
+      phases.add(_buildBpPhase());
+      phases.add(_buildStressPhase());
+      return phases;
+    }
+
+    // 2. Routine Scheduled Cycles:
+    // HR, HRV & SpO2: every 10 minutes (always included in routine round)
+    final phases = <_MeasurementPhase>[
+      _buildHrPhase(),
+      _buildSpo2Phase(),
+    ];
+
+    // Respiration & Temperature: every 1 hour (>= 50 minutes since last round or not yet set)
+    final tempDue = _state.tempC <= 0.0 ||
+        _lastTempScheduledTime == null ||
+        now.difference(_lastTempScheduledTime!) >= (scheduleDurations.tempInterval - const Duration(minutes: 5));
+
+    final rrDue = _state.respiratoryRate <= 0 ||
+        _lastRrScheduledTime == null ||
+        now.difference(_lastRrScheduledTime!) >= (scheduleDurations.rrInterval - const Duration(minutes: 5));
+
+    if (rrDue && _isBreathHardwareSupported) {
+      phases.add(_buildBreathPhase());
+    }
+    if (tempDue) {
+      phases.add(_buildTempPhase());
+    }
+
+    // Blood Pressure: every 4 hours (>= 230 minutes since last measurement, or if null)
+    final bpDue = _state.systolic == null ||
+        _lastBpScheduledTime == null ||
+        now.difference(_lastBpScheduledTime!) >= (scheduleDurations.bpInterval - const Duration(minutes: 10));
+
+    if (bpDue) {
+      phases.add(_buildBpPhase());
+    }
+
+    // Stress: synchronized with HR / HRV (every 10 minutes)
+    phases.add(_buildStressPhase());
 
     return phases;
   }
 
   void _startScheduler() async {
     _schedulerTimer?.cancel();
-    _cyclePhase = 0;
-    // Allow BLE bus to settle for 500ms before starting Phase 0 (Heart Rate & HRV)
+    _isStandby = false;
+    _currentPhaseIndex = 0;
+    _isInitialCycle = true;
+    // Allow BLE bus to settle for 500ms before starting initial measurement round
     await Future.delayed(const Duration(milliseconds: 500));
+    _startNextRound();
+  }
+
+  void _startNextRound() async {
+    if (_state.connectionStatus != BleConnectionStatus.connected) return;
+
+    _isStandby = false;
+    _roundStartTime = DateTime.now();
+    _activePhases = _buildPhasesForCurrentRound();
+    _currentPhaseIndex = 0;
+
+    debugPrint('[BandSession] 🚀 Starting measurement round (${_activePhases.length} phases, initial: $_isInitialCycle)');
     _runNextPhase();
   }
 
   void _runNextPhase() async {
     if (_state.connectionStatus != BleConnectionStatus.connected) return;
 
-    final phases = _getPhases();
-    final current = phases[_cyclePhase % phases.length];
-    debugPrint('[BandSession] 🔄 Scheduler Phase: ${current.name} (duration: ${current.duration.inSeconds}s)');
+    if (_currentPhaseIndex >= _activePhases.length) {
+      _onRoundCompleted();
+      return;
+    }
+
+    final current = _activePhases[_currentPhaseIndex];
+    debugPrint('[BandSession] 🔄 Scheduler Phase [${_currentPhaseIndex + 1}/${_activePhases.length}]: ${current.name} (duration: ${current.duration.inSeconds}s)');
     _currentPhaseHadValidVital = false;
     _consistencyTracker.recordPhaseStart(current.name, current.duration);
-    
+
     try {
       await current.start();
     } catch (e) {
@@ -867,8 +973,8 @@ class BandSessionService {
           _consecutiveFailedPhases++;
           debugPrint('[BandSession] ⚠️ Phase ${current.name} ended with NO valid vitals (consecutive failed phases: $_consecutiveFailedPhases)');
           final elapsed = DateTime.now().difference(_lastValidPulseTime).inSeconds;
-          // Require at least 4 consecutive failed pulsatile phases AND >= 180s elapsed
-          if (_consecutiveFailedPhases >= 4 && elapsed >= 180 && !_state.isRemoved) {
+          final maxNoPulse = profileConfig.isHospital ? 180 : (profileConfig.hrInterval.inSeconds * 2);
+          if (_consecutiveFailedPhases >= 4 && elapsed >= maxNoPulse && !_state.isRemoved) {
             _confirmBandRemoved('no vitals across $_consecutiveFailedPhases consecutive phases (${elapsed}s elapsed)');
           }
         } else {
@@ -889,23 +995,67 @@ class BandSessionService {
         }
       }
 
-      _cyclePhase++;
-      if (_cyclePhase % phases.length == 0) {
-        _consistencyTracker.recordCycleCompleted(
-          hr: _state.hr,
-          spo2: _state.spo2,
-          tempC: _state.tempC,
-          bpSys: _state.systolic,
-          bpDia: _state.diastolic,
-        );
-        // Between full measurement cycles: refresh battery and steps safely without heavy sleep dump
-        try {
-          await _sdk.readBattery();
-          await _sdk.readSportStep();
-        } catch (_) {}
-      }
+      _currentPhaseIndex++;
       _runNextPhase();
     });
+  }
+
+  void _onRoundCompleted() async {
+    final now = DateTime.now();
+
+    // Mark scheduled timestamps for the parameters that were evaluated in this round
+    if (_activePhases.any((p) => p.name == 'Temperature')) {
+      _lastTempScheduledTime = now;
+    }
+    if (_activePhases.any((p) => p.name == 'Respiration')) {
+      _lastRrScheduledTime = now;
+    }
+    if (_activePhases.any((p) => p.name == 'Blood Pressure')) {
+      _lastBpScheduledTime = now;
+    }
+
+    _consistencyTracker.recordCycleCompleted(
+      hr: _state.hr,
+      spo2: _state.spo2,
+      tempC: _state.tempC,
+      bpSys: _state.systolic,
+      bpDia: _state.diastolic,
+    );
+
+    // Stop all active sensors to power down LEDs completely
+    await _stopAllSensors();
+
+    // Between measurement cycles: refresh battery and steps safely without heavy sleep dump
+    try {
+      await _sdk.readBattery();
+      await _sdk.readSportStep();
+    } catch (_) {}
+
+    _isInitialCycle = false;
+
+    if (profileConfig.isHospital) {
+      // Hospital mode: continuous sensing loop
+      await Future.delayed(const Duration(milliseconds: 600));
+      _startNextRound();
+    } else {
+      // Consumer mode: Enter low-power Standby mode
+      _isStandby = true;
+      final elapsed = now.difference(_roundStartTime);
+      final targetInterval = scheduleDurations.hrInterval; // 10 minutes
+      final remaining = targetInterval - elapsed;
+      final restDuration = remaining.isNegative ? const Duration(seconds: 5) : remaining;
+      final nextCheckMinutes = (restDuration.inSeconds / 60).ceil();
+
+      debugPrint('[BandSession] 💤 Round finished in ${elapsed.inSeconds}s. Standby for ${restDuration.inSeconds}s (Next check in ${nextCheckMinutes}m) to maximize battery.');
+      _emit(_state.copyWith(
+        activePhase: 'Standby (Next check in ${nextCheckMinutes}m)',
+      ));
+
+      _schedulerTimer?.cancel();
+      _schedulerTimer = Timer(restDuration, () {
+        _startNextRound();
+      });
+    }
   }
 
   Future<void> disconnect() async {
@@ -930,8 +1080,13 @@ class BandSessionService {
     _hrIngestTimer?.cancel();
     _otherTimer?.cancel();
     _schedulerTimer?.cancel();
+    _schedulerTimer = null;
     _bpMeasureTimer?.cancel();
     _bpMeasureTimer = null;
+    _isStandby = false;
+    _isInitialCycle = true;
+    _activePhases.clear();
+    _currentPhaseIndex = 0;
     if (_historyReadCompleter != null && !_historyReadCompleter!.isCompleted) {
       _historyReadCompleter!.complete();
     }
@@ -1016,6 +1171,7 @@ class BandSessionService {
     try {
       await _sdk.stopDetectBP();
     } catch (_) {}
+    _lastBpScheduledTime = DateTime.now();
     _startScheduler();
   }
 

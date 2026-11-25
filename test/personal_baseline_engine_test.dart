@@ -118,14 +118,14 @@ void main() {
       expect(hospitalEngine.shouldRecalculate(now: now.add(const Duration(minutes: 5))), isFalse);
       expect(hospitalEngine.shouldRecalculate(now: now.add(const Duration(minutes: 10, seconds: 1))), isTrue);
 
-      // Consumer profile: 45-minute interval
+      // Consumer profile: 1-hour interval
       final consumerEngine = PersonalBaselineEngine(
         config: VitalVueProfileConfig.consumer(),
       );
       expect(consumerEngine.shouldRecalculate(now: now), isTrue);
       consumerEngine.markRecalculated(now: now);
-      expect(consumerEngine.shouldRecalculate(now: now.add(const Duration(minutes: 20))), isFalse);
-      expect(consumerEngine.shouldRecalculate(now: now.add(const Duration(minutes: 46))), isTrue);
+      expect(consumerEngine.shouldRecalculate(now: now.add(const Duration(minutes: 30))), isFalse);
+      expect(consumerEngine.shouldRecalculate(now: now.add(const Duration(minutes: 61))), isTrue);
     });
   });
 }

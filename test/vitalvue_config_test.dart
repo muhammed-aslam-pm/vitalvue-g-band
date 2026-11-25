@@ -38,17 +38,18 @@ void main() {
       expect(config.isHospital, isFalse);
       expect(config.isConsumer, isTrue);
 
-      // Consumer frequencies
-      expect(config.hrInterval, equals(const Duration(minutes: 5)));
-      expect(config.hrvInterval, equals(const Duration(minutes: 15)));
-      expect(config.rrInterval, equals(const Duration(minutes: 20)));
-      expect(config.spo2Interval, equals(const Duration(minutes: 20)));
-      expect(config.tempInterval, equals(const Duration(minutes: 45)));
-      expect(config.stressInterval, equals(const Duration(minutes: 20)));
+      // Consumer frequencies (Battery optimized for Consumer Edition)
+      expect(config.hrInterval, equals(const Duration(minutes: 10)));
+      expect(config.hrvInterval, equals(const Duration(minutes: 10)));
+      expect(config.rrInterval, equals(const Duration(hours: 1)));
+      expect(config.spo2Interval, equals(const Duration(minutes: 10)));
+      expect(config.tempInterval, equals(const Duration(hours: 1)));
+      expect(config.bpInterval, equals(const Duration(hours: 4)));
+      expect(config.stressInterval, equals(const Duration(minutes: 10)));
       expect(config.stepsInterval, equals(const Duration(minutes: 5)));
       expect(config.caloriesInterval, equals(const Duration(minutes: 30)));
       expect(config.distanceInterval, equals(const Duration(minutes: 10)));
-      expect(config.personalBaselineInterval, equals(const Duration(minutes: 45)));
+      expect(config.personalBaselineInterval, equals(const Duration(hours: 1)));
       expect(config.enableContinuousBpDetection, isFalse); // Power saving
     });
 
