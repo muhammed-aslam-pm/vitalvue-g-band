@@ -53,7 +53,7 @@ class VitalsSseService {
           queryParameters: {'token': token},
         );
 
-        debugPrint('SSE: Connecting to $uri...');
+        debugPrint('SSE: Connecting to $_endpoint...');
 
         final req = await _httpClient!.getUrl(uri);
         req.headers
@@ -95,7 +95,7 @@ class VitalsSseService {
           } else if (line.isEmpty) {
             // Empty line = end of event block
             if (eventType != null && dataBuf != null) {
-              debugPrint('SSE: Received event: $eventType\nSSE Data: $dataBuf');
+              debugPrint('SSE: event=$eventType bytes=${dataBuf.length}');
               final ev = _parse(eventType, dataBuf);
               if (ev != null && !ctrl.isClosed) ctrl.add(ev);
             }

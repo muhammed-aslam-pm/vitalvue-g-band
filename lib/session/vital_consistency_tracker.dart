@@ -97,6 +97,7 @@ class VitalConsistencyTracker {
 
   // Throttling timers to prevent flooding Sentry with duplicate warnings
   final Map<String, DateTime> _lastSentryAlertTimestamps = {};
+  final Map<String, DateTime> _lastGapLogTimestamps = {};
 
   // Maximum silence thresholds before warning on Sentry (while band is connected and worn)
   static const Duration _hrGapThreshold = Duration(minutes: 8);
@@ -108,6 +109,7 @@ class VitalConsistencyTracker {
 
   // Cooldown between repeating identical Sentry alerts
   static const Duration _sentryAlertCooldown = Duration(minutes: 10);
+  static const Duration _gapLogCooldown = Duration(seconds: 60);
 
   // ── Event Handlers ─────────────────────────────────────────────────────────
 
@@ -313,10 +315,15 @@ class VitalConsistencyTracker {
   void _checkVitalGap(String vitalName, DateTime? lastSeen, Duration threshold, String key) {
     if (lastSeen == null) return; // Haven't received first reading yet (still in warmup)
 
-    final elapsed = DateTime.now().difference(lastSeen);
+    final now = DateTime.now();
+    final elapsed = now.difference(lastSeen);
     if (elapsed > threshold) {
       final gapMinutes = elapsed.inMinutes;
-      debugPrint('[VitalConsistency] ⚠️ Vital Gap: $vitalName missing for ${gapMinutes}m (threshold: ${threshold.inMinutes}m)');
+      final lastLog = _lastGapLogTimestamps[key];
+      if (lastLog == null || now.difference(lastLog) >= _gapLogCooldown) {
+        _lastGapLogTimestamps[key] = now;
+        debugPrint('[VitalConsistency] ⚠️ Vital Gap: $vitalName missing for ${gapMinutes}m (threshold: ${threshold.inMinutes}m)');
+      }
 
       _captureThrottledAlert(
         key: 'gap_$key',

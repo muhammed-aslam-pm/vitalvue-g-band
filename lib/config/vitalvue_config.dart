@@ -111,12 +111,12 @@ class VitalVueProfileConfig {
       bpInterval: Duration(minutes: 5), // Continuous/rotation cycle
       bpMode: BpMeasurementMode.nurseConfigurable,
       ingestInterval: Duration(seconds: 60), // Clinical 1-min ingest
-      hrDetectionDuration: Duration(seconds: 35),
-      spo2DetectionDuration: Duration(seconds: 25),
-      breathDetectionDuration: Duration(seconds: 25),
+      hrDetectionDuration: Duration(seconds: 40),
+      spo2DetectionDuration: Duration(seconds: 40),
+      breathDetectionDuration: Duration(seconds: 30),
       tempDetectionDuration: Duration(seconds: 20),
-      bpDetectionDuration: Duration(seconds: 55),
-      stressDetectionDuration: Duration(seconds: 30),
+      bpDetectionDuration: Duration(seconds: 60),
+      stressDetectionDuration: Duration(seconds: 55),
     );
   }
 
@@ -142,12 +142,12 @@ class VitalVueProfileConfig {
       bpInterval: Duration(hours: 4),
       bpMode: BpMeasurementMode.userOrAlgorithm,
       ingestInterval: Duration(minutes: 10), // 10-min routine cloud transmission
-      hrDetectionDuration: Duration(seconds: 25),
-      spo2DetectionDuration: Duration(seconds: 20),
-      breathDetectionDuration: Duration(seconds: 20),
-      tempDetectionDuration: Duration(seconds: 15),
-      bpDetectionDuration: Duration(seconds: 45),
-      stressDetectionDuration: Duration(seconds: 25),
+      hrDetectionDuration: Duration(seconds: 40),
+      spo2DetectionDuration: Duration(seconds: 40),
+      breathDetectionDuration: Duration(seconds: 30),
+      tempDetectionDuration: Duration(seconds: 20),
+      bpDetectionDuration: Duration(seconds: 60),
+      stressDetectionDuration: Duration(seconds: 55),
     );
   }
 

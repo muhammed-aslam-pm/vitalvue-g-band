@@ -1,4 +1,5 @@
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:sentry_flutter/sentry_flutter.dart';
 
 import '../auth/auth_interceptor.dart';
@@ -21,14 +22,6 @@ class BandVitalsApi {
         connectTimeout: const Duration(seconds: 15),
         receiveTimeout: const Duration(seconds: 20),
         headers: {'Content-Type': 'application/json'},
-      ));
-      _dio.interceptors.add(LogInterceptor(
-        request: true,
-        requestHeader: true,
-        requestBody: true,
-        responseHeader: false,
-        responseBody: true,
-        error: true,
       ));
       if (authInterceptor != null) {
         _dio.interceptors.add(authInterceptor);
@@ -169,11 +162,9 @@ class BandVitalsApi {
       span?.finish();
 
       if (!isConnected) {
-        // ignore: avoid_print
-        print('[Cloud] ✓ Final disconnect ingest sent (Status: ${resp.statusCode})');
+        debugPrint('[Cloud] ✓ Disconnect ingest (${resp.statusCode}) isRemoved=$isRemoved');
       } else {
-        // ignore: avoid_print
-        print('[Cloud] ✓ Ingest sent (Status: ${resp.statusCode}) HR: $hr, SpO2: $spo2, RR: $respirationRate');
+        debugPrint('[Cloud] ✓ Ingest (${resp.statusCode}) isConnected=$isConnected isRemoved=$isRemoved hr=$hr spo2=$spo2 rr=$respirationRate');
       }
 
       Sentry.addBreadcrumb(Breadcrumb(
@@ -209,11 +200,9 @@ class BandVitalsApi {
       );
 
       if (!isConnected) {
-        // ignore: avoid_print
-        print('[Cloud] ✗ Final disconnect ingest failed (Error: ${e.message})');
+        debugPrint('[Cloud] ✗ Disconnect ingest failed (${e.response?.statusCode ?? "net"}): ${e.response?.data ?? e.message}');
       } else {
-        // ignore: avoid_print
-        print('[Cloud] ✗ Ingest failed (Error: ${e.message})');
+        debugPrint('[Cloud] ✗ Ingest failed (${e.response?.statusCode ?? "net"}): ${e.response?.data ?? e.message}');
       }
       return false;
     }
@@ -226,6 +215,7 @@ class BandVitalsApi {
   Future<bool> bulkIngest(
     List<Map<String, dynamic>> payloads, {
     int batchSize = 25,
+    bool logEachBatch = true,
     Future<void> Function(int startIndex, int endIndex)? onBatchSuccess,
   }) async {
     if (payloads.isEmpty) return true;
@@ -255,8 +245,7 @@ class BandVitalsApi {
         span.finish();
 
         if (!ok) {
-          // ignore: avoid_print
-          print('[Cloud] ✗ Bulk ingest batch failed (Status: ${resp.statusCode})');
+          debugPrint('[Cloud] ✗ Bulk ingest batch ${i ~/ batchSize + 1} failed (${resp.statusCode}): ${resp.data}');
           transaction.finish(status: const SpanStatus.internalError());
           return false;
         }
@@ -266,8 +255,7 @@ class BandVitalsApi {
           try {
             await onBatchSuccess(i, end);
           } catch (e) {
-            // ignore: avoid_print
-            print('[Cloud] Warning: onBatchSuccess callback error: $e');
+            debugPrint('[Cloud] ⚠️ onBatchSuccess error: $e');
           }
         }
 
@@ -282,8 +270,9 @@ class BandVitalsApi {
           },
         ));
 
-        // ignore: avoid_print
-        print('[Cloud] ✓ Bulk ingest sent (Status: ${resp.statusCode}) Batch ${i ~/ batchSize + 1} (${batch.length} items)');
+        if (logEachBatch) {
+          debugPrint('[Cloud] ✓ Bulk ingest (${resp.statusCode}) batch ${i ~/ batchSize + 1} (${batch.length} items)');
+        }
       } on DioException catch (e, stackTrace) {
         span.status = const SpanStatus.internalError();
         span.finish();
@@ -301,8 +290,7 @@ class BandVitalsApi {
           }),
         );
 
-        // ignore: avoid_print
-        print('[Cloud] ✗ Bulk ingest failed (Error: ${e.message})');
+        debugPrint('[Cloud] ✗ Bulk ingest batch ${i ~/ batchSize + 1} failed (${e.response?.statusCode ?? "net"}): ${e.response?.data ?? e.message}');
         transaction.finish(status: const SpanStatus.internalError());
         return false;
       }
@@ -314,8 +302,6 @@ class BandVitalsApi {
 
   Future<bool> changeDevice(String newDeviceId) async {
     final url = '${_baseUrl}api/v1/patients/me/change-device';
-    // ignore: avoid_print
-    print('[Cloud] Attempting to change device to: $newDeviceId');
     final span = Sentry.getSpan()?.startChild(
       'http.client',
       description: 'PATCH $url',
@@ -327,6 +313,12 @@ class BandVitalsApi {
       final ok = resp.statusCode != null && resp.statusCode! < 300;
       span?.status = ok ? const SpanStatus.ok() : const SpanStatus.internalError();
       span?.finish();
+
+      if (ok) {
+        debugPrint('[Cloud] ✓ changeDevice($newDeviceId) ok (${resp.statusCode})');
+      } else {
+        debugPrint('[Cloud] ✗ changeDevice($newDeviceId) status=${resp.statusCode} body=${resp.data}');
+      }
 
       Sentry.addBreadcrumb(Breadcrumb(
         message: 'changeDevice PATCH response: status=${resp.statusCode}, ok=$ok',
@@ -351,8 +343,7 @@ class BandVitalsApi {
         }),
       );
 
-      // ignore: avoid_print
-      print('[Cloud] ✗ changeDevice failed: ${e.message}');
+      debugPrint('[Cloud] ✗ changeDevice($newDeviceId) failed (${e.response?.statusCode ?? "net"}): ${e.response?.data ?? e.message}');
       return false;
     }
   }

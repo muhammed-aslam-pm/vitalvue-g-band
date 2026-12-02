@@ -690,6 +690,7 @@ void onStart(ServiceInstance service) async {
 
         int totalBatches = 0;
         int totalIngested = 0;
+        Map<String, dynamic>? singleSyncSample;
 
         while (true) {
           if (isManualDisconnect) {
@@ -705,7 +706,9 @@ void onStart(ServiceInstance service) async {
           final uningested = await db.getUningestedVitals(limit: 100);
           if (uningested.isEmpty) break;
 
-          debugPrint('[Background] Found ${uningested.length} uningested vital records to sync');
+          if (totalBatches == 0 && uningested.length > 1) {
+            debugPrint('[Background] Bulk sync starting ($initialPending pending, history=$isHistorySync)');
+          }
 
           final ids = <int>[];
           final payloads = <Map<String, dynamic>>[];
@@ -716,6 +719,16 @@ void onStart(ServiceInstance service) async {
 
             final ts = row['timestamp'] as int? ?? DateTime.now().millisecondsSinceEpoch;
             final recordedAt = DateTime.fromMillisecondsSinceEpoch(ts, isUtc: true);
+            final rowRemoved = (row['isRemoved'] == 1) || isRemoved;
+
+            singleSyncSample ??= {
+              'hr': (row['hr'] as int?) ?? 0,
+              'spo2': (row['spo2'] as int?) ?? 0,
+              'rr': (row['respirationRate'] as int?) ?? 0,
+              'bpSys': (row['bpSys'] as int?) ?? 0,
+              'bpDia': (row['bpDia'] as int?) ?? 0,
+              'isRemoved': rowRemoved,
+            };
 
             payloads.add(BandVitalsApi.buildVitalPayload(
               patientId: row['patient_id'] as int? ?? patientId,
@@ -737,7 +750,7 @@ void onStart(ServiceInstance service) async {
               battery: (row['battery'] as int?) ?? battery,
               phoneBattery: -1,
               isConnected: isConnected,
-              isRemoved: (row['isRemoved'] == 1) || isRemoved,
+              isRemoved: rowRemoved,
               recordedAt: recordedAt,
             ));
           }
@@ -746,6 +759,7 @@ void onStart(ServiceInstance service) async {
           final success = await api.bulkIngest(
             payloads,
             batchSize: 25,
+            logEachBatch: false,
             onBatchSuccess: (startIndex, endIndex) async {
               final batchIds = ids.sublist(startIndex, endIndex);
               await db.markMultipleAsIngested(batchIds);
@@ -759,13 +773,11 @@ void onStart(ServiceInstance service) async {
                   'pending': remaining,
                 });
               }
-              debugPrint('[Background] ✓ Immediately marked ${batchIds.length} vitals as ingested (progress: $syncedCount/${ids.length})');
             },
           );
 
           if (success) {
             consecutiveIngestFailures = 0;
-            debugPrint('[Background] ✓ Synced & marked $syncedCount vitals as ingested');
           } else {
             consecutiveIngestFailures++;
             debugPrint('[Background] ✗ Bulk sync interrupted ($syncedCount/${payloads.length} succeeded, remainder will retry)');
@@ -796,6 +808,16 @@ void onStart(ServiceInstance service) async {
             }
             break;
           }
+        }
+
+        if (totalIngested == 1 && singleSyncSample != null) {
+          debugPrint(
+            '[Cloud] ✓ Live sync ok (isConnected=$isConnected isRemoved=${singleSyncSample['isRemoved']} '
+            'hr=${singleSyncSample['hr']} spo2=${singleSyncSample['spo2']} rr=${singleSyncSample['rr']} '
+            'bp=${singleSyncSample['bpSys']}/${singleSyncSample['bpDia']})',
+          );
+        } else if (totalIngested > 1) {
+          debugPrint('[Background] ✓ Bulk sync complete ($totalIngested records in $totalBatches batches, isRemoved=$isRemoved)');
         }
 
         if (totalIngested > 0) {
@@ -901,7 +923,7 @@ void onStart(ServiceInstance service) async {
             state.tempC == 0.0 &&
             state.tempSkin == 0.0 &&
             sys == 0) {
-          debugPrint('[Background] Skipping ingest: all vitals are zero');
+          debugPrint('[Background] Skipping ingest: all vitals are zero (isRemoved=${state.isRemoved})');
           return;
         }
 
@@ -942,7 +964,6 @@ void onStart(ServiceInstance service) async {
       },
       onHistoryRecords: (records) async {
         final db = VitalsDatabase.instance;
-        debugPrint('[Background] Processing ${records.length} historical records from band...');
         int deduplicatedCount = 0;
         int queuedCount = 0;
 
@@ -1010,7 +1031,9 @@ void onStart(ServiceInstance service) async {
           level: SentryLevel.info,
         ));
 
-        debugPrint('[Background] 📦 History sync: $queuedCount records queued for bulk ingest, $deduplicatedCount already covered by live ingest');
+        if (queuedCount > 0 || deduplicatedCount > 0) {
+          debugPrint('[Background] 📦 History batch (${records.length} raw): queued=$queuedCount, deduped=$deduplicatedCount');
+        }
       },
       onHistoryComplete: () async {
         if (isManualDisconnect) {
@@ -1133,6 +1156,7 @@ void onStart(ServiceInstance service) async {
       // ── Accidental Disconnect Detection ──
       if (wasConnected && isDisconnected && !isManualDisconnect) {
         wasConnected = false;
+        debugPrint('[Background][BLE] ⚠️ Accidental disconnect detected (wasConnected=true, manual=false)');
         final enableAccidentalAlert =
             await BackgroundPreferences.getEnableAccidentalDisconnectAlert();
 
@@ -1168,6 +1192,9 @@ void onStart(ServiceInstance service) async {
             );
           }
         }
+      } else if (!wasConnected && isConnected) {
+        wasConnected = true;
+        debugPrint('[Background][BLE] ✅ Band connected');
       } else if (isConnected) {
         wasConnected = true;
       }
@@ -1175,6 +1202,10 @@ void onStart(ServiceInstance service) async {
       // ── Off-Wrist Detection ──
       if (!wasRemoved && state.isRemoved) {
         wasRemoved = true;
+        debugPrint(
+          '[Background][OffWrist] 🚨 Alert triggered (isRemoved: false -> true | '
+          'hr=${state.hr} spo2=${state.spo2} phase="${state.activePhase}" cycle=${state.cycleCount})',
+        );
         patientBandRemovalTimer?.cancel();
         final enableTts = await BackgroundPreferences.getEnableTts();
         final enablePush = await BackgroundPreferences.getEnablePush();
@@ -1210,6 +1241,7 @@ void onStart(ServiceInstance service) async {
         patientBandRemovalTimer =
             Timer(const Duration(minutes: 10), () async {
           if (wasRemoved) {
+            debugPrint('[Background][OffWrist] ⏰ 10-minute follow-up alert firing (still off-wrist)');
             final followUpTts = await BackgroundPreferences.getEnableTts();
             final followUpPush = await BackgroundPreferences.getEnablePush();
 
@@ -1244,6 +1276,10 @@ void onStart(ServiceInstance service) async {
         });
       } else if (wasRemoved && !state.isRemoved) {
         wasRemoved = false;
+        debugPrint(
+          '[Background][OffWrist] ✅ Alert cleared (isRemoved: true -> false | '
+          'hr=${state.hr} spo2=${state.spo2} phase="${state.activePhase}")',
+        );
         patientBandRemovalTimer?.cancel();
       }
 

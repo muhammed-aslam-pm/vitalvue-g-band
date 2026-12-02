@@ -1,4 +1,5 @@
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 
 import 'auth_token_store.dart';
 import 'user_profile.dart';
@@ -19,16 +20,7 @@ class AuthRepository {
           baseUrl: baseUrl.endsWith('/') ? baseUrl : '$baseUrl/',
           connectTimeout: const Duration(seconds: 15),
           receiveTimeout: const Duration(seconds: 20),
-        )) {
-    _dio.interceptors.add(LogInterceptor(
-      request: true,
-      requestHeader: true,
-      requestBody: true,
-      responseHeader: false,
-      responseBody: true,
-      error: true,
-    ));
-  }
+        ));
 
   final AuthTokenStore _store;
   final Dio _dio;
@@ -45,6 +37,7 @@ class AuthRepository {
         options: Options(headers: {'Content-Type': 'application/json'}),
       );
     } on DioException catch (e) {
+      debugPrint('[Auth] ${e.requestOptions.path} failed (${e.response?.statusCode ?? "net"}): ${e.message}');
       throw AuthException._fromDio(e);
     }
   }
@@ -75,6 +68,7 @@ class AuthRepository {
         userId: userId,
       );
     } on DioException catch (e) {
+      debugPrint('[Auth] ${e.requestOptions.path} failed (${e.response?.statusCode ?? "net"}): ${e.message}');
       throw AuthException._fromDio(e);
     }
   }
@@ -105,6 +99,7 @@ class AuthRepository {
       await _store.saveAccessToken(newAccess);
       return newAccess;
     } on DioException catch (e) {
+      debugPrint('[Auth] ${e.requestOptions.path} failed (${e.response?.statusCode ?? "net"}): ${e.message}');
       throw AuthException._fromDio(e);
     }
   }
@@ -125,6 +120,7 @@ class AuthRepository {
       final body = resp.data as Map<String, dynamic>;
       return UserProfile.fromJson(body);
     } on DioException catch (e) {
+      debugPrint('[Auth] ${e.requestOptions.path} failed (${e.response?.statusCode ?? "net"}): ${e.message}');
       throw AuthException._fromDio(e);
     }
   }

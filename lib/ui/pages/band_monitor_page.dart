@@ -1054,7 +1054,7 @@ class _OffWristBanner extends StatelessWidget {
                       ),
                     ),
                     Text(
-                      'No heart rate signal for >100 seconds. Please reapply sensor.',
+                      'No valid pulse signal detected. Please ensure the band is snug on your wrist.',
                       style: TextStyle(
                         color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.7),
                         fontSize: 12,

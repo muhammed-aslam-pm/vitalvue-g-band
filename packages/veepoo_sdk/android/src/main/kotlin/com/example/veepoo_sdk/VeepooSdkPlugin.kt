@@ -33,7 +33,84 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
     private var currentMac: String? = null
     private var currentConnectStatusListener: IABleConnectStatusListener? = null
     private var isHeartDetecting = false
+    private var isSpo2Detecting = false
+    private var isBreathDetecting = false
+    private var isBpDetecting = false
+    private var isTempDetecting = false
+    private var isHrvDetecting = false
+    private var isStressDetecting = false
     private var heartRetryRunnable: Runnable? = null
+    private var lastCustomSettingData: CustomSettingData? = null
+    private var lastPwdWearDetectStatus: EFunctionStatus? = null
+
+    // Per-phase sensor diagnostic counters (for concise summary & wear-error debugging)
+    private var hrCallbacks = 0
+    private var hrValidCount = 0
+    private var hrWearErrorCount = 0
+    private var hrBusyCount = 0
+    private var hrRetries = 0
+    private var hrLastStatus: EHeartStatus? = null
+    private var hrLastValidValue = 0
+    private var hrFirstValidLogged = false
+
+    private var spo2Callbacks = 0
+    private var spo2ValidCount = 0
+    private var rrValidCount = 0
+    private var spo2UnpassWearCount = 0
+    private var spo2BusyCount = 0
+    private var spo2LastSpState: ESPO2HStatus? = null
+    private var spo2LastDevState: EDeviceStatus? = null
+    private var spo2LastVal = 0
+    private var rrLastVal = 0
+    private var spo2FirstValidLogged = false
+    private var rrFirstValidLogged = false
+
+    private var breathCallbacks = 0
+    private var breathValidCount = 0
+    private var breathLastDevState: EDeviceStatus? = null
+    private var breathLastVal = 0
+    private var breathFirstValidLogged = false
+
+    private var bpCallbacks = 0
+    private var bpMaxProgress = 0
+    private var bpLastStatus: EBPDetectStatus? = null
+    private var bpLastHigh = 0
+    private var bpLastLow = 0
+    private var bpWearOffCount = 0
+    private var bpBusyCount = 0
+    private var bpChargingCount = 0
+    private var bpLowBatCount = 0
+    private var bpCompletedLogged = false
+
+    private var tempCallbacks = 0
+    private var tempMaxProgress = 0
+    private var tempLastDevState = -1
+    private var tempLastOprate = -1
+    private var tempLastCore = 0f
+    private var tempLastSkin = 0f
+    private var tempFirstValidLogged = false
+
+    private var hrvCallbacks = 0
+    private var hrvLastVal = 0
+    private var hrvFailState: HrvDetectState? = null
+    private var hrvStopped = false
+
+    private var stressCallbacks = 0
+    private var stressMaxProgress = 0
+    private var stressLastVal = 0
+    private var stressFailState: PressureDetectState? = null
+    private var stressStopped = false
+
+    private fun bleStatusLabel(status: Int): String = when (status) {
+        0 -> "DEV_DISCONNECTED"
+        1 -> "DEV_CONNECTING"
+        2 -> "DEV_CONNECTED"
+        3 -> "DEV_DISCONNECTING"
+        16 -> "STATUS_CONNECTED"
+        19 -> "SERVICE_READY"
+        32 -> "STATUS_DISCONNECTED"
+        else -> "CODE_$status"
+    }
 
     override fun onAttachedToEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
         context = flutterPluginBinding.applicationContext
@@ -54,6 +131,8 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
             "connect" -> {
                 val mac = call.argument<String>("mac") ?: return result.error("INVALID_ARG", "MAC required", null)
                 currentMac = mac
+                lastCustomSettingData = null
+                lastPwdWearDetectStatus = null
                 Log.i(TAG, "[connect] Connecting to MAC: $mac")
                 
                 // Ensure scanning is stopped prior to GATT connection to prevent status 133 errors
@@ -73,7 +152,7 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
                 // Register connection status listener immediately to avoid missing callbacks
                 val listener = object : IABleConnectStatusListener() {
                     override fun onConnectStatusChanged(mac: String?, status: Int) {
-                        Log.i(TAG, "[connectionState] mac=$mac status=$status")
+                        Log.i(TAG, "[connectionState] mac=$mac status=$status (${bleStatusLabel(status)})")
                         sendEvent(JSONObject().apply {
                             put("type", "connectionState")
                             put("state", status)
@@ -137,6 +216,16 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
             }
             "disconnect" -> {
                 val isReplied = java.util.concurrent.atomic.AtomicBoolean(false)
+                lastCustomSettingData = null
+                lastPwdWearDetectStatus = null
+                isHeartDetecting = false
+                isSpo2Detecting = false
+                isBreathDetecting = false
+                isBpDetecting = false
+                isTempDetecting = false
+                isHrvDetecting = false
+                isStressDetecting = false
+                heartRetryRunnable?.let { mainHandler.removeCallbacks(it) }
                 try {
                     currentMac?.let { mac ->
                         currentConnectStatusListener?.let { listener ->
@@ -160,8 +249,9 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
                 object : IPwdDataListener {
                     override fun onPwdDataChange(pwdData: PwdData?) {
                         val status = pwdData?.getmStatus()
-                        val success = status == EPwdStatus.CHECK_AND_TIME_SUCCESS
-                        Log.i(TAG, "[confirmDevicePwd] onPwdDataChange status=$status success=$success")
+                        lastPwdWearDetectStatus = pwdData?.wearDetectFunction
+                        val success = status == EPwdStatus.CHECK_AND_TIME_SUCCESS || status == EPwdStatus.CHECK_SUCCESS
+                        Log.i(TAG, "[confirmDevicePwd] onPwdDataChange status=$status success=$success wearDetect=$lastPwdWearDetectStatus devVer=${pwdData?.deviceVersion}")
                         if (isReplied.compareAndSet(false, true)) {
                             mainHandler.post { result.success(success) }
                         }
@@ -174,7 +264,20 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
                     }
                 }, 
                 object : IDeviceFuctionDataListener {
-                    override fun onFunctionSupportDataChange(functionSupport: FunctionDeviceSupportData?) {}
+                    override fun onFunctionSupportDataChange(functionSupport: FunctionDeviceSupportData?) {
+                        if (functionSupport != null) {
+                            val checkWearSupported = try {
+                                FunctionCheckUtil.getInstance(context).checkCheckWear()
+                            } catch (_: Exception) {
+                                false
+                            }
+                            Log.i(
+                                TAG,
+                                "[deviceSupport] hr=${functionSupport.heartDetect} spo2=${functionSupport.spo2H} bp=${functionSupport.bp} temp=${functionSupport.temperatureFunction} hrv=${functionSupport.hrvFunction} allDayHrv=${functionSupport.allDayHrvFunc} stress=${functionSupport.stress} breath=${functionSupport.beathFunction} autoMeasure=${functionSupport.autoMeasure} ecg=${functionSupport.ecg} checkWear=$checkWearSupported wearDetect=$lastPwdWearDetectStatus skinType=${functionSupport.skinType} originVer=${functionSupport.originProtcolVersion}"
+                            )
+                            sendDeviceSupportEvent(functionSupport, checkWearSupported)
+                        }
+                    }
                     override fun onDeviceFunctionPackage1Report(p0: DeviceFunctionPackage1?) {}
                     override fun onDeviceFunctionPackage2Report(p0: DeviceFunctionPackage2?) {}
                     override fun onDeviceFunctionPackage3Report(p0: DeviceFunctionPackage3?) {}
@@ -186,7 +289,15 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
                     override fun onSocialMsgSupportDataChange2(p0: FunctionSocailMsgData?) {}
                 }, 
                 object : ICustomSettingDataListener {
-                    override fun OnSettingDataChange(p0: CustomSettingData?) {}
+                    override fun OnSettingDataChange(customSettingData: CustomSettingData?) {
+                        lastCustomSettingData = customSettingData
+                        if (customSettingData != null) {
+                            Log.i(
+                                TAG,
+                                "[customSetting] skin=${customSettingData.skin} skinLevel=${customSettingData.skinLevel} autoHr=${customSettingData.autoHeartDetect} autoBp=${customSettingData.autoBpDetect} autoHrv=${customSettingData.autoHrv} autoTemp=${customSettingData.autoTemperatureDetect} stress=${customSettingData.stressDetect} lowSpo2=${customSettingData.lowSpo2hRemain}"
+                            )
+                        }
+                    }
                 }, pwd, true)
             }
             "enableAutoDetectSettings" -> {
@@ -198,42 +309,45 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
                 try {
                     val setting = AllSetSetting(EAllSetType.SPO2H_NIGHT_AUTO_DETECT, 0, 0, 23, 59, 1, 1)
                     VPOperateManager.getInstance().settingSpo2hAutoDetect(IBleWriteResponse { code ->
-                        Log.d(TAG, "[settingSpo2hAutoDetect] writeResponse code=$code")
+                        if (code != 0) Log.w(TAG, "[settingSpo2hAutoDetect] writeResponse code=$code")
                     }, object : IAllSetDataListener {
                         override fun onAllSetDataChangeListener(data: AllSetData?) {
-                            Log.i(TAG, "[settingSpo2hAutoDetect] onAllSetDataChangeListener result=${data?.oprateResult} oprate=${data?.oprate}")
+                            Log.i(TAG, "[settingSpo2hAutoDetect] result=${data?.oprateResult} oprate=${data?.oprate}")
                         }
                     }, setting)
                 } catch (e: Exception) {
                     Log.e(TAG, "[settingSpo2hAutoDetect] Error: ${e.message}")
                 }
 
-                // 2. Custom Settings for Auto Detect (Heart, BP, Temp, HRV, Stress, SpO2)
-                try {
-                    val customSetting = CustomSetting(true, true, true, true, autoBp).apply {
-                        setOpenAutoHeartDetect(true)
-                        setOpenAutoBpDetect(autoBp)
-                        setIsOpenSpo2hLowRemind(EFunctionStatus.SUPPORT_OPEN)
-                        setIsOpenAutoHRV(EFunctionStatus.SUPPORT_OPEN)
-                        setIsOpenAutoTemperatureDetect(EFunctionStatus.SUPPORT_OPEN)
-                        setStressDetect(EFunctionStatus.SUPPORT_OPEN)
-                        temperatureUnit = ETemperatureUnit.CELSIUS
-                        bloodGlucoseUnit = EBloodGlucoseUnit.mmol_L
-                        uricAcidUnit = EUricAcidUnit.umol_L
-                        bloodFatUnit = EBloodFatUnit.mmol_L
-                    }
-                    VPOperateManager.getInstance().changeCustomSetting(IBleWriteResponse { code ->
-                        Log.d(TAG, "[changeCustomSetting] writeResponse code=$code")
-                    }, object : ICustomSettingDataListener {
-                        override fun OnSettingDataChange(customSettingData: CustomSettingData?) {
-                            Log.i(TAG, "[changeCustomSetting] OnSettingDataChange data=$customSettingData")
-                        }
-                    }, customSetting)
-                } catch (e: Exception) {
-                    Log.e(TAG, "[changeCustomSetting] Error: ${e.message}")
-                }
+                // 2. Read-modify-write Custom Settings so skin wear monitoring and unsupported flags are preserved
+                configureCustomSettingsSafe(autoBp)
+
+                // 3. Ensure hardware wear check is enabled when supported by the watch
+                enableWearDetectionIfSupported()
 
                 result.success(true)
+            }
+            "readCheckWear" -> {
+                val supported = try {
+                    FunctionCheckUtil.getInstance(context).checkCheckWear()
+                } catch (_: Exception) {
+                    false
+                }
+                val enabled = lastPwdWearDetectStatus == EFunctionStatus.SUPPORT_OPEN
+                Log.i(TAG, "[readCheckWear] supported=$supported wearDetect=$lastPwdWearDetectStatus enabled=$enabled")
+                sendEvent(JSONObject().apply {
+                    put("type", "checkWearStatus")
+                    put("supported", supported)
+                    put("isOpen", enabled)
+                    put("status", lastPwdWearDetectStatus?.name ?: "UNKNOWN")
+                })
+                result.success(true)
+            }
+            "setCheckWear" -> {
+                val isOpen = call.argument<Boolean>("isOpen") ?: true
+                setWearDetectionSetting(isOpen) { ok ->
+                    result.success(ok)
+                }
             }
             "syncPersonInfo" -> {
                 val sex = if (call.argument<Int>("sex") == 1) ESex.MAN else ESex.WOMEN
@@ -253,31 +367,96 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
                 }, PersonInfoData(sex, height, weight, age, targetStep))
             }
             "startDetectHeart" -> {
-                Log.i(TAG, "[startDetectHeart] Starting heart rate detection...")
+                hrCallbacks = 0
+                hrValidCount = 0
+                hrWearErrorCount = 0
+                hrBusyCount = 0
+                hrRetries = 0
+                hrLastStatus = null
+                hrLastValidValue = 0
+                hrFirstValidLogged = false
+                Log.i(TAG, "[HR][Start]")
                 isHeartDetecting = true
                 startHeartDetectionWithRetry()
                 result.success(true)
             }
             "stopDetectHeart" -> {
+                val wasActive = isHeartDetecting
                 isHeartDetecting = false
                 heartRetryRunnable?.let { mainHandler.removeCallbacks(it) }
                 VPOperateManager.getInstance().stopDetectHeart(IBleWriteResponse { })
+                if (wasActive) {
+                    Log.i(TAG, "[HR][Stop] cb=$hrCallbacks valid=$hrValidCount lastVal=$hrLastValidValue lastStatus=$hrLastStatus wearErr=$hrWearErrorCount busy=$hrBusyCount retries=$hrRetries")
+                }
                 result.success(true)
             }
             "startDetectSPO2" -> {
-                Log.i(TAG, "[startDetectSPO2] Starting SpO2 & Respiration detection...")
+                isSpo2Detecting = true
+                spo2Callbacks = 0
+                spo2ValidCount = 0
+                rrValidCount = 0
+                spo2UnpassWearCount = 0
+                spo2BusyCount = 0
+                spo2LastSpState = null
+                spo2LastDevState = null
+                spo2LastVal = 0
+                rrLastVal = 0
+                spo2FirstValidLogged = false
+                rrFirstValidLogged = false
+                Log.i(TAG, "[SpO2][Start]")
                 VPOperateManager.getInstance().startDetectSPO2H(IBleWriteResponse { },
                 object : ISpo2hDataListener {
                     override fun onSpO2HADataChange(spo2Data: Spo2hData?) {
-                        Log.d(TAG, "[spo2] state=${spo2Data?.spState} deviceState=${spo2Data?.deviceState} value=${spo2Data?.value} rate=${spo2Data?.rateValue}")
                         if (spo2Data != null) {
-                            if (spo2Data.value > 0) {
+                            spo2Callbacks++
+                            val devState = spo2Data.deviceState
+                            if (spo2Data.spState != spo2LastSpState || devState != spo2LastDevState) {
+                                Log.i(
+                                    TAG,
+                                    "[SpO2] state: ($spo2LastSpState,$spo2LastDevState) -> (${spo2Data.spState},$devState) val=${spo2Data.value} rr=${spo2Data.rateValue} checking=${spo2Data.isChecking} prog=${spo2Data.checkingProgress}"
+                                )
+                                spo2LastSpState = spo2Data.spState
+                                spo2LastDevState = devState
+                            }
+                            if (devState == EDeviceStatus.UNPASS_WEAR) {
+                                spo2UnpassWearCount++
+                                emitWearError("spo2", "UNPASS_WEAR", spo2UnpassWearCount)
+                                return
+                            }
+                            if (devState == EDeviceStatus.CHARGING) {
+                                emitWearError("spo2", "CHARGING", 1, isCharging = true)
+                                return
+                            }
+                            if (devState == EDeviceStatus.BUSY ||
+                                devState == EDeviceStatus.DETECT_BP ||
+                                devState == EDeviceStatus.DETECT_HEART ||
+                                devState == EDeviceStatus.DETECT_AUTO_FIVE ||
+                                devState == EDeviceStatus.DETECT_FTG ||
+                                devState == EDeviceStatus.DETECT_PPG
+                            ) {
+                                spo2BusyCount++
+                                emitSensorBusy("spo2", devState.name)
+                            }
+
+                            if (spo2Data.value in 50..100) {
+                                spo2ValidCount++
+                                spo2LastVal = spo2Data.value
+                                if (!spo2FirstValidLogged) {
+                                    spo2FirstValidLogged = true
+                                    Log.i(TAG, "[SpO2] first valid spo2=${spo2Data.value} (cb=$spo2Callbacks devState=$devState)")
+                                }
                                 sendEvent(JSONObject().apply {
                                     put("type", "spo2")
                                     put("value", spo2Data.value)
                                 })
                             }
-                            if (spo2Data.rateValue > 0) {
+                            if (spo2Data.rateValue in 5..60) {
+                                rrValidCount++
+                                rrLastVal = spo2Data.rateValue
+                                if (!rrFirstValidLogged) {
+                                    rrFirstValidLogged = true
+                                    Log.i(TAG, "[SpO2] first valid rr=${spo2Data.rateValue} (cb=$spo2Callbacks devState=$devState)")
+                                }
                                 sendEvent(JSONObject().apply {
                                     put("type", "respiratoryRate")
                                     put("value", spo2Data.rateValue)
@@ -289,10 +468,18 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
                 result.success(true)
             }
             "stopDetectSPO2" -> {
+                val wasActive = isSpo2Detecting
+                isSpo2Detecting = false
                 VPOperateManager.getInstance().stopDetectSPO2H(IBleWriteResponse { },
                 object : ISpo2hDataListener {
                     override fun onSpO2HADataChange(spo2Data: Spo2hData?) {}
                 })
+                if (wasActive) {
+                    Log.i(
+                        TAG,
+                        "[SpO2][Stop] cb=$spo2Callbacks validSpo2=$spo2ValidCount(last=$spo2LastVal) validRr=$rrValidCount(last=$rrLastVal) lastState=($spo2LastSpState,$spo2LastDevState) unpassWear=$spo2UnpassWearCount busy=$spo2BusyCount"
+                    )
+                }
                 result.success(true)
             }
             "isBreathSupported" -> {
@@ -310,21 +497,40 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
                     false
                 }
                 if (!hasBreath) {
-                    Log.i(TAG, "[startDetectBreath] Band does not support dedicated breath detection hardware, skipping to prevent unsupported toast")
+                    Log.d(TAG, "[Breath] Unsupported on hardware, skipping")
                     result.success(false)
                     return
                 }
-                Log.i(TAG, "[startDetectBreath] Starting breath detection...")
+                isBreathDetecting = true
+                breathCallbacks = 0
+                breathValidCount = 0
+                breathLastDevState = null
+                breathLastVal = 0
+                breathFirstValidLogged = false
+                Log.i(TAG, "[Breath][Start]")
                 VPOperateManager.getInstance().startDetectBreath(IBleWriteResponse { },
                 object : IBreathDataListener {
                     override fun onDataChange(breathData: BreathData?) {
-                        val value = breathData?.value ?: 0
-                        Log.d(TAG, "[breathData] progress=${breathData?.progressValue} value=$value")
-                        if (breathData != null && value > 0) {
-                            sendEvent(JSONObject().apply {
-                                put("type", "respiratoryRate")
-                                put("value", value)
-                            })
+                        if (breathData != null) {
+                            breathCallbacks++
+                            val value = breathData.value
+                            val devState = breathData.deviceStateEnum
+                            if (devState != breathLastDevState) {
+                                Log.i(TAG, "[Breath] devState: $breathLastDevState -> $devState (prog=${breathData.progressValue} val=$value)")
+                                breathLastDevState = devState
+                            }
+                            if (value > 0) {
+                                breathValidCount++
+                                breathLastVal = value
+                                if (!breathFirstValidLogged) {
+                                    breathFirstValidLogged = true
+                                    Log.i(TAG, "[Breath] first valid rr=$value (cb=$breathCallbacks devState=$devState)")
+                                }
+                                sendEvent(JSONObject().apply {
+                                    put("type", "respiratoryRate")
+                                    put("value", value)
+                                })
+                            }
                         }
                     }
                 })
@@ -340,33 +546,77 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
                     result.success(true)
                     return
                 }
-                Log.i(TAG, "[stopDetectBreath] Stopping breath detection...")
+                val wasActive = isBreathDetecting
+                isBreathDetecting = false
                 VPOperateManager.getInstance().stopDetectBreath(IBleWriteResponse { },
                 object : IBreathDataListener {
                     override fun onDataChange(breathData: BreathData?) {}
                 })
+                if (wasActive) {
+                    Log.i(TAG, "[Breath][Stop] cb=$breathCallbacks valid=$breathValidCount lastVal=$breathLastVal lastDevState=$breathLastDevState")
+                }
                 result.success(true)
             }
             "startDetectBP" -> {
-                Log.i(TAG, "[startDetectBP] Starting blood pressure detection...")
+                isBpDetecting = true
+                bpCallbacks = 0
+                bpMaxProgress = 0
+                bpLastStatus = null
+                bpLastHigh = 0
+                bpLastLow = 0
+                bpWearOffCount = 0
+                bpBusyCount = 0
+                bpChargingCount = 0
+                bpLowBatCount = 0
+                bpCompletedLogged = false
+                Log.i(TAG, "[BP][Start]")
                 VPOperateManager.getInstance().startDetectBP(IBleWriteResponse { },
                 object : IBPDetectDataListener {
                     override fun onDataChange(bpData: BpData?) {
-                        val status = bpData?.status
-                        val high = bpData?.highPressure ?: 0
-                        val low = bpData?.lowPressure ?: 0
-                        val progress = bpData?.progress ?: 0
-                        Log.d(TAG, "[bloodPressure] status=$status progress=$progress high=$high low=$low")
-                        if (bpData != null && progress >= 100) {
+                        if (bpData == null) return
+                        bpCallbacks++
+                        val status = bpData.status
+                        val high = bpData.highPressure
+                        val low = bpData.lowPressure
+                        val progress = bpData.progress
+                        if (progress > bpMaxProgress) bpMaxProgress = progress
+                        if (status != bpLastStatus) {
+                            Log.i(TAG, "[BP] status: $bpLastStatus -> $status (prog=$progress val=$high/$low)")
+                            bpLastStatus = status
+                        }
+                        when (status) {
+                            EBPDetectStatus.STATE_BP_WEAR_OFF -> {
+                                bpWearOffCount++
+                                emitWearError("bp", "STATE_BP_WEAR_OFF", bpWearOffCount)
+                            }
+                            EBPDetectStatus.STATE_BP_BUSY -> {
+                                bpBusyCount++
+                                emitSensorBusy("bp", "STATE_BP_BUSY")
+                            }
+                            EBPDetectStatus.STATE_BP_CHARGING -> {
+                                bpChargingCount++
+                                emitWearError("bp", "CHARGING", bpChargingCount, isCharging = true)
+                            }
+                            EBPDetectStatus.STATE_BP_LOW_BATTERY -> bpLowBatCount++
+                            else -> {}
+                        }
+                        if (progress >= 100) {
+                            bpLastHigh = high
+                            bpLastLow = low
                             // Veepoo SDK valid systolic range [60-300], diastolic range [20-200]
                             if (high >= 60 && low >= 20) {
+                                if (!bpCompletedLogged) {
+                                    bpCompletedLogged = true
+                                    Log.i(TAG, "[BP] complete: $high/$low status=$status (cb=$bpCallbacks)")
+                                }
                                 sendEvent(JSONObject().apply {
                                     put("type", "bloodPressure")
                                     put("sys", high)
                                     put("dia", low)
                                 })
-                            } else {
-                                Log.w(TAG, "[bloodPressure] Reading $high/$low discarded (inconclusive measurement, not a wear error)")
+                            } else if (!bpCompletedLogged) {
+                                bpCompletedLogged = true
+                                Log.w(TAG, "[BP] Reading $high/$low discarded (status=$status, inconclusive)")
                             }
                         }
                     }
@@ -374,19 +624,50 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
                 result.success(true)
             }
             "stopDetectBP" -> {
+                val wasActive = isBpDetecting
+                isBpDetecting = false
                 VPOperateManager.getInstance().stopDetectBP(IBleWriteResponse { }, EBPDetectModel.DETECT_MODEL_PUBLIC)
+                if (wasActive) {
+                    Log.i(TAG, "[BP][Stop] cb=$bpCallbacks maxProg=$bpMaxProgress last=$bpLastHigh/$bpLastLow lastStatus=$bpLastStatus wearOff=$bpWearOffCount busy=$bpBusyCount charging=$bpChargingCount lowBat=$bpLowBatCount")
+                }
                 result.success(true)
             }
             "startDetectTemp" -> {
-                Log.i(TAG, "[startDetectTemp] Starting temperature detection...")
+                isTempDetecting = true
+                tempCallbacks = 0
+                tempMaxProgress = 0
+                tempLastDevState = -1
+                tempLastOprate = -1
+                tempLastCore = 0f
+                tempLastSkin = 0f
+                tempFirstValidLogged = false
+                Log.i(TAG, "[Temp][Start]")
                 VPOperateManager.getInstance().startDetectTempture(IBleWriteResponse { },
                 object : ITemptureDetectDataListener {
                     override fun onDataChange(tempData: TemptureDetectData?) {
-                        val progress = tempData?.progress ?: 0
-                        val temp = tempData?.tempture ?: 0f
-                        val tempBase = tempData?.temptureBase ?: 0f
-                        Log.d(TAG, "[temperature] progress=$progress core=$temp skin=$tempBase")
+                        if (tempData == null) return
+                        tempCallbacks++
+                        val progress = tempData.progress
+                        val temp = tempData.tempture
+                        val tempBase = tempData.temptureBase
+                        val devState = tempData.deviceState
+                        val oprate = tempData.oprate
+                        if (progress > tempMaxProgress) tempMaxProgress = progress
+                        if (devState != tempLastDevState || oprate != tempLastOprate) {
+                            Log.i(TAG, "[Temp] state: (op=$tempLastOprate,dev=$tempLastDevState) -> (op=$oprate,dev=$devState) prog=$progress core=$temp skin=$tempBase")
+                            tempLastDevState = devState
+                            tempLastOprate = oprate
+                        }
+                        if (devState in 1..7) {
+                            emitSensorBusy("temp", "DEV_BUSY_$devState")
+                        }
                         if (temp > 0f || tempBase > 0f) {
+                            tempLastCore = temp
+                            tempLastSkin = tempBase
+                            if (!tempFirstValidLogged) {
+                                tempFirstValidLogged = true
+                                Log.i(TAG, "[Temp] first valid core=$temp skin=$tempBase (prog=$progress dev=$devState)")
+                            }
                             sendEvent(JSONObject().apply {
                                 put("type", "temperature")
                                 put("value", temp)
@@ -398,19 +679,23 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
                 result.success(true)
             }
             "stopDetectTemp" -> {
+                val wasActive = isTempDetecting
+                isTempDetecting = false
                 VPOperateManager.getInstance().stopDetectTempture(IBleWriteResponse { },
                 object : ITemptureDetectDataListener {
                     override fun onDataChange(tempData: TemptureDetectData?) {}
                 })
+                if (wasActive) {
+                    Log.i(TAG, "[Temp][Stop] cb=$tempCallbacks maxProg=$tempMaxProgress op=$tempLastOprate devState=$tempLastDevState core=$tempLastCore skin=$tempLastSkin")
+                }
                 result.success(true)
             }
             "readSportStep" -> {
-                Log.i(TAG, "[readSportStep] Reading daily activity/steps data...")
                 VPOperateManager.getInstance().readSportStep(IBleWriteResponse { },
                 object : ISportDataListener {
                     override fun onSportDataChange(sportData: SportData?) {
                         if (sportData != null) {
-                            Log.d(TAG, "[sportData] steps=${sportData.step} dis=${sportData.dis} kcal=${sportData.kcal}")
+                            Log.i(TAG, "[sportData] steps=${sportData.step} dis=${sportData.dis} kcal=${sportData.kcal}")
                             sendEvent(JSONObject().apply {
                                 put("type", "sportData")
                                 put("step", sportData.step)
@@ -423,12 +708,19 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
                 result.success(true)
             }
             "startDetectHrv" -> {
-                Log.i(TAG, "[startDetectHrv] Starting HRV detection...")
+                isHrvDetecting = true
+                hrvCallbacks = 0
+                hrvLastVal = 0
+                hrvFailState = null
+                hrvStopped = false
+                Log.i(TAG, "[HRV][Start]")
                 VPOperateManager.getInstance().startDetectHrv(IBleWriteResponse { },
                 object : IHrvDetectListener {
                     override fun onHrvDetect(hrv: Int) {
-                        Log.d(TAG, "[hrvData] hrv=$hrv")
+                        hrvCallbacks++
                         if (hrv > 0) {
+                            hrvLastVal = hrv
+                            Log.i(TAG, "[HRV] value=$hrv")
                             sendEvent(JSONObject().apply {
                                 put("type", "hrv")
                                 put("value", hrv)
@@ -436,29 +728,51 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
                         }
                     }
                     override fun onDetectFailed(detectState: HrvDetectState) {
-                        Log.e(TAG, "[hrv] onDetectFailed state=$detectState")
+                        hrvFailState = detectState
+                        Log.w(TAG, "[HRV] failed state=$detectState code=${detectState.code} des=${detectState.des}")
+                        if (detectState == HrvDetectState.WEAR_OFF) {
+                            emitWearError("hrv", "WEAR_OFF", 1)
+                        } else if (detectState == HrvDetectState.BUSY) {
+                            emitSensorBusy("hrv", "BUSY")
+                        }
                     }
                     override fun onDetectStop() {
-                        Log.i(TAG, "[hrv] onDetectStop")
+                        hrvStopped = true
+                        Log.i(TAG, "[HRV] onDetectStop")
                     }
                 })
                 result.success(true)
             }
             "stopDetectHrv" -> {
+                val wasActive = isHrvDetecting
+                isHrvDetecting = false
                 VPOperateManager.getInstance().stopDetectHrv(IBleWriteResponse { }, object : IHrvDetectListener {
                     override fun onHrvDetect(hrv: Int) {}
                     override fun onDetectFailed(detectState: HrvDetectState) {}
                     override fun onDetectStop() {}
                 })
+                if (wasActive) {
+                    Log.i(TAG, "[HRV][Stop] cb=$hrvCallbacks lastVal=$hrvLastVal failState=$hrvFailState stopped=$hrvStopped")
+                }
                 result.success(true)
             }
             "startDetectPressure" -> {
-                Log.i(TAG, "[startDetectPressure] Starting pressure (stress) detection...")
+                isStressDetecting = true
+                stressCallbacks = 0
+                stressMaxProgress = 0
+                stressLastVal = 0
+                stressFailState = null
+                stressStopped = false
+                Log.i(TAG, "[Stress][Start]")
                 VPOperateManager.getInstance().startDetectPressure(IBleWriteResponse { },
                 object : IPressureDetectListener {
-                    override fun onDetecting(progress: Int) {}
+                    override fun onDetecting(progress: Int) {
+                        stressCallbacks++
+                        if (progress > stressMaxProgress) stressMaxProgress = progress
+                    }
                     override fun onDetectSuccess(pressure: Int) {
-                        Log.d(TAG, "[pressureData] stress=$pressure")
+                        stressLastVal = pressure
+                        Log.i(TAG, "[Stress] value=$pressure")
                         if (pressure > 0) {
                             sendEvent(JSONObject().apply {
                                 put("type", "stress")
@@ -467,27 +781,38 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
                         }
                     }
                     override fun onDetectFailed(detectState: PressureDetectState) {
-                        Log.e(TAG, "[pressure] onDetectFailed state=$detectState")
+                        stressFailState = detectState
+                        Log.w(TAG, "[Stress] failed state=$detectState code=${detectState.code} des=${detectState.des}")
+                        if (detectState == PressureDetectState.WEAR_OFF) {
+                            emitWearError("stress", "WEAR_OFF", 1)
+                        } else if (detectState == PressureDetectState.BUSY) {
+                            emitSensorBusy("stress", "BUSY")
+                        }
                     }
                     override fun onDetectStop() {
-                        Log.i(TAG, "[pressure] onDetectStop")
+                        stressStopped = true
+                        Log.i(TAG, "[Stress] onDetectStop")
                     }
                 })
                 result.success(true)
             }
             "stopDetectPressure" -> {
+                val wasActive = isStressDetecting
+                isStressDetecting = false
                 VPOperateManager.getInstance().stopDetectPressure(IBleWriteResponse { })
+                if (wasActive) {
+                    Log.i(TAG, "[Stress][Stop] progCb=$stressCallbacks maxProg=$stressMaxProgress val=$stressLastVal failState=$stressFailState stopped=$stressStopped")
+                }
                 result.success(true)
             }
             "readBattery" -> {
-                Log.i(TAG, "[readBattery] Reading battery level...")
                 VPOperateManager.getInstance().readBattery(IBleWriteResponse { code ->
-                    Log.d(TAG, "[readBattery] writeResponse code=$code")
+                    if (code != 0) Log.w(TAG, "[readBattery] writeResponse code=$code")
                 }, object : IBatteryDataListener {
                     override fun onDataChange(batteryData: BatteryData?) {
                         if (batteryData != null) {
                             val level = if (batteryData.isPercent) batteryData.batteryPercent else batteryData.batteryLevel
-                            Log.i(TAG, "[battery] level=$level (isPercent=${batteryData.isPercent}, percent=${batteryData.batteryPercent}, levelVal=${batteryData.batteryLevel})")
+                            Log.i(TAG, "[battery] level=$level (isPercent=${batteryData.isPercent})")
                             sendEvent(JSONObject().apply {
                                 put("type", "battery")
                                 put("value", level)
@@ -531,9 +856,12 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
             }
             "startDetectEcg" -> {
                 Log.i(TAG, "[startDetectEcg] Starting ECG detection...")
+                var lastEcgStatus: String? = null
+                var lastEcgUnpass: Boolean? = null
+                var lastEcgMilestone = -1
                 try {
                     VPOperateManager.getInstance().startDetectECG(IBleWriteResponse { code ->
-                        Log.d(TAG, "[startDetectEcg] writeResponse code=$code")
+                        if (code != 0) Log.w(TAG, "[startDetectEcg] writeResponse code=$code")
                     }, true, object : IECGDetectListener {
                         override fun onEcgDetectInfoChange(info: EcgDetectInfo?) {
                             Log.d(TAG, "[ecgInfo] freq=${info?.frequency} drawFreq=${info?.drawFrequency}")
@@ -546,7 +874,13 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
                                 val hr = if (state.hr1 > 0) state.hr1 else state.hr2
                                 val hrv = state.hrv
                                 val isUnpassWear = state.deviceState == EDeviceStatus.UNPASS_WEAR
-                                Log.d(TAG, "[ecgState] progress=$progress status=$statusName hr=$hr hrv=$hrv unpassWear=$isUnpassWear")
+                                val milestone = progress / 25
+                                if (statusName != lastEcgStatus || isUnpassWear != lastEcgUnpass || milestone > lastEcgMilestone) {
+                                    lastEcgStatus = statusName
+                                    lastEcgUnpass = isUnpassWear
+                                    lastEcgMilestone = milestone
+                                    Log.i(TAG, "[ecgState] progress=$progress status=$statusName hr=$hr hrv=$hrv unpassWear=$isUnpassWear")
+                                }
                                 
                                 sendEvent(JSONObject().apply {
                                     put("type", "ecgState")
@@ -670,36 +1004,195 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
         })
     }
 
+    private fun isStatusSupported(status: EFunctionStatus?): Boolean =
+        status != null && status != EFunctionStatus.UNSUPPORT && status != EFunctionStatus.UNKONW
+
+    private fun emitWearError(sensor: String, reason: String, count: Int, isCharging: Boolean = false) {
+        sendEvent(JSONObject().apply {
+            put("type", "wearError")
+            put("sensor", sensor)
+            put("reason", reason)
+            put("count", count)
+            put("isCharging", isCharging)
+        })
+    }
+
+    private fun emitSensorBusy(sensor: String, reason: String) {
+        sendEvent(JSONObject().apply {
+            put("type", "sensorBusy")
+            put("sensor", sensor)
+            put("reason", reason)
+        })
+    }
+
+    private fun sendDeviceSupportEvent(functionSupport: FunctionDeviceSupportData, checkWearSupported: Boolean) {
+        sendEvent(JSONObject().apply {
+            put("type", "deviceSupport")
+            put("hr", isStatusSupported(functionSupport.heartDetect))
+            put("spo2", isStatusSupported(functionSupport.spo2H))
+            put("bp", isStatusSupported(functionSupport.bp))
+            put("temp", isStatusSupported(functionSupport.temperatureFunction))
+            put("hrv", isStatusSupported(functionSupport.hrvFunction))
+            put("stress", isStatusSupported(functionSupport.stress))
+            put("breath", isStatusSupported(functionSupport.beathFunction))
+            put("ecg", isStatusSupported(functionSupport.ecg))
+            put("checkWear", checkWearSupported)
+            put("wearDetectStatus", lastPwdWearDetectStatus?.name ?: "UNKNOWN")
+        })
+    }
+
+    private fun buildSafeCustomSetting(existing: CustomSettingData?, autoBp: Boolean): CustomSetting {
+        val customSetting = if (existing != null) {
+            CustomSetting(existing)
+        } else {
+            CustomSetting(true, true, true, true, autoBp)
+        }
+        return customSetting.apply {
+            setHaveMetricSystem(true)
+            setMetricSystem(true)
+            setIs24Hour(true)
+            setOpenAutoHeartDetect(true)
+            setOpenAutoBpDetect(autoBp)
+            if (existing == null || isStatusSupported(existing.lowSpo2hRemain)) {
+                setIsOpenSpo2hLowRemind(EFunctionStatus.SUPPORT_OPEN)
+            }
+            if (existing == null || isStatusSupported(existing.autoHrv)) {
+                setIsOpenAutoHRV(EFunctionStatus.SUPPORT_OPEN)
+            }
+            if (existing == null || isStatusSupported(existing.autoTemperatureDetect)) {
+                setIsOpenAutoTemperatureDetect(EFunctionStatus.SUPPORT_OPEN)
+            }
+            if (existing == null || isStatusSupported(existing.stressDetect)) {
+                setStressDetect(EFunctionStatus.SUPPORT_OPEN)
+            }
+            temperatureUnit = ETemperatureUnit.CELSIUS
+            bloodGlucoseUnit = EBloodGlucoseUnit.mmol_L
+            uricAcidUnit = EUricAcidUnit.umol_L
+            bloodFatUnit = EBloodFatUnit.mmol_L
+        }
+    }
+
+    private fun writeCustomSetting(customSetting: CustomSetting) {
+        VPOperateManager.getInstance().changeCustomSetting(IBleWriteResponse { code ->
+            if (code != 0) Log.w(TAG, "[changeCustomSetting] writeResponse code=$code")
+        }, object : ICustomSettingDataListener {
+            override fun OnSettingDataChange(customSettingData: CustomSettingData?) {
+                lastCustomSettingData = customSettingData
+                Log.i(
+                    TAG,
+                    "[changeCustomSetting] status=${customSettingData?.status} skin=${customSettingData?.skin} skinLevel=${customSettingData?.skinLevel} autoHr=${customSettingData?.autoHeartDetect} autoBp=${customSettingData?.autoBpDetect} autoHrv=${customSettingData?.autoHrv} autoTemp=${customSettingData?.autoTemperatureDetect} stress=${customSettingData?.stressDetect} lowSpo2=${customSettingData?.lowSpo2hRemain}"
+                )
+            }
+        }, customSetting)
+    }
+
+    private fun configureCustomSettingsSafe(autoBp: Boolean) {
+        val existing = lastCustomSettingData
+        if (existing != null) {
+            try {
+                writeCustomSetting(buildSafeCustomSetting(existing, autoBp))
+            } catch (e: Exception) {
+                Log.e(TAG, "[changeCustomSetting] Error: ${e.message}")
+            }
+            return
+        }
+        try {
+            VPOperateManager.getInstance().readCustomSetting(IBleWriteResponse { code ->
+                if (code != 0) Log.w(TAG, "[readCustomSetting] writeResponse code=$code")
+            }, object : ICustomSettingDataListener {
+                override fun OnSettingDataChange(customSettingData: CustomSettingData?) {
+                    lastCustomSettingData = customSettingData
+                    try {
+                        writeCustomSetting(buildSafeCustomSetting(customSettingData, autoBp))
+                    } catch (e: Exception) {
+                        Log.e(TAG, "[changeCustomSetting] Error after read: ${e.message}")
+                    }
+                }
+            })
+        } catch (e: Exception) {
+            Log.e(TAG, "[readCustomSetting] Error: ${e.message}")
+        }
+    }
+
+    private fun enableWearDetectionIfSupported() {
+        val supported = try {
+            FunctionCheckUtil.getInstance(context).checkCheckWear()
+        } catch (_: Exception) {
+            false
+        }
+        if (!supported) {
+            Log.d(TAG, "[checkWear] Not supported on device (wearDetect=$lastPwdWearDetectStatus)")
+            return
+        }
+        if (lastPwdWearDetectStatus == EFunctionStatus.SUPPORT_OPEN) {
+            Log.i(TAG, "[checkWear] Already enabled on device (SUPPORT_OPEN)")
+            return
+        }
+        setWearDetectionSetting(true) { }
+    }
+
+    private fun setWearDetectionSetting(isOpen: Boolean, onDone: (Boolean) -> Unit) {
+        val supported = try {
+            FunctionCheckUtil.getInstance(context).checkCheckWear()
+        } catch (_: Exception) {
+            false
+        }
+        if (!supported) {
+            mainHandler.post { onDone(false) }
+            return
+        }
+        val setting = CheckWearSetting().apply { this.isOpen = isOpen }
+        VPOperateManager.getInstance().setttingCheckWear(IBleWriteResponse { code ->
+            if (code != 0) Log.w(TAG, "[setttingCheckWear] writeResponse code=$code")
+        }, object : ICheckWearDataListener {
+            override fun onCheckWearDataChange(checkWearData: CheckWearData?) {
+                val state = checkWearData?.checkWearState
+                val ok = state == ECheckWear.OPEN_SUCCESS || state == ECheckWear.CLOSE_SUCCESS
+                if (state == ECheckWear.OPEN_SUCCESS) {
+                    lastPwdWearDetectStatus = EFunctionStatus.SUPPORT_OPEN
+                } else if (state == ECheckWear.CLOSE_SUCCESS) {
+                    lastPwdWearDetectStatus = EFunctionStatus.SUPPORT_CLOSE
+                }
+                Log.i(TAG, "[setttingCheckWear] isOpen=$isOpen state=$state ok=$ok")
+                mainHandler.post { onDone(ok) }
+            }
+        }, setting)
+    }
+
     private fun startHeartDetectionWithRetry() {
         heartRetryRunnable?.let { mainHandler.removeCallbacks(it) }
         VPOperateManager.getInstance().startDetectHeart(IBleWriteResponse { },
             object : IHeartDataListener {
                 override fun onDataChange(heartData: HeartData?) {
                     if (heartData != null) {
+                        hrCallbacks++
                         val status = heartData.heartStatus
                         val value = heartData.data
-                        Log.d(TAG, "[heartRate] status=$status value=$value")
-                        if (value > 20) {
+                        if (status != hrLastStatus) {
+                            Log.i(TAG, "[HR] status: $hrLastStatus -> $status (val=$value)")
+                            hrLastStatus = status
+                        }
+                        if (status == EHeartStatus.STATE_HEART_BUSY) {
+                            hrBusyCount++
+                            emitSensorBusy("hr", "STATE_HEART_BUSY")
+                        }
+                        if (status != EHeartStatus.STATE_HEART_WEAR_ERROR && value > 20) {
+                            hrValidCount++
+                            hrLastValidValue = value
+                            if (!hrFirstValidLogged) {
+                                hrFirstValidLogged = true
+                                Log.i(TAG, "[HR] first valid=$value status=$status (cb=$hrCallbacks wearErr=$hrWearErrorCount retries=$hrRetries)")
+                            }
                             sendEvent(JSONObject().apply {
                                 put("type", "heartRate")
                                 put("value", value)
                             })
-                        } else if (status == EHeartStatus.STATE_HEART_WEAR_ERROR && isHeartDetecting) {
-                            Log.i(TAG, "[heartRate] Sensor reported STATE_HEART_WEAR_ERROR during active detection; resetting & retrying...")
-                            val r = Runnable {
-                                if (isHeartDetecting) {
-                                    try {
-                                        VPOperateManager.getInstance().stopDetectHeart(IBleWriteResponse { })
-                                    } catch (_: Exception) {}
-                                    mainHandler.postDelayed({
-                                        if (isHeartDetecting) {
-                                            startHeartDetectionWithRetry()
-                                        }
-                                    }, 400)
-                                }
+                        } else if (status == EHeartStatus.STATE_HEART_WEAR_ERROR) {
+                            hrWearErrorCount++
+                            if (hrWearErrorCount <= 3 || hrWearErrorCount % 5 == 0) {
+                                Log.w(TAG, "[HR] WEAR_ERROR (#$hrWearErrorCount, cb=$hrCallbacks) -> continuing continuous stream")
                             }
-                            heartRetryRunnable = r
-                            mainHandler.postDelayed(r, 1000)
+                            emitWearError("hr", "STATE_HEART_WEAR_ERROR", hrWearErrorCount)
                         }
                     }
                 }
@@ -913,13 +1406,9 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
                 }
             }
 
-            override fun onReadOriginProgress(progress: Float) {
-                Log.d(TAG, "[readOriginData] progress=$progress")
-            }
+            override fun onReadOriginProgress(progress: Float) {}
 
-            override fun onReadOriginProgressDetail(day: Int, date: String?, current: Int, total: Int) {
-                Log.d(TAG, "[readOriginData] day=$day date=$date current=$current total=$total")
-            }
+            override fun onReadOriginProgressDetail(day: Int, date: String?, current: Int, total: Int) {}
 
             override fun onReadOriginComplete() {
                 Log.i(TAG, "[readOriginData] Completed reading historical data from band")
@@ -931,7 +1420,7 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
         }
 
         val writeResp = IBleWriteResponse { code ->
-            Log.d(TAG, "[readOriginData] writeCode=$code")
+            if (code != 0) Log.w(TAG, "[readOriginData] writeCode=$code")
         }
 
         if (readAllDays) {
@@ -966,13 +1455,13 @@ class VeepooSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHan
         eventSink = events
         // Setup connection listener to stream connection states
         val macToRegister = currentMac ?: run {
-            Log.w(TAG, "[onListen] No MAC stored, cannot register connect status listener")
+            Log.d(TAG, "[onListen] Stream attached (no active MAC yet)")
             return
         }
         Log.i(TAG, "[onListen] Registering connection status listener for MAC=$macToRegister")
         VPOperateManager.getInstance().registerConnectStatusListener(macToRegister, object : IABleConnectStatusListener() {
             override fun onConnectStatusChanged(mac: String?, status: Int) {
-                Log.i(TAG, "[connectionState] mac=$mac status=$status")
+                Log.i(TAG, "[connectionState] mac=$mac status=$status (${bleStatusLabel(status)})")
                 sendEvent(JSONObject().apply {
                     put("type", "connectionState")
                     put("state", status)

@@ -10,12 +10,12 @@ import 'vital_consistency_tracker.dart';
 
 class VitalsScheduleDurations {
   const VitalsScheduleDurations({
-    this.spo2Duration = const Duration(seconds: 20),
-    this.breathDuration = const Duration(seconds: 25),
+    this.spo2Duration = const Duration(seconds: 40),
+    this.breathDuration = const Duration(seconds: 30),
     this.tempDuration = const Duration(seconds: 20),
-    this.bpDuration = const Duration(seconds: 55),
-    this.stressDuration = const Duration(seconds: 35),
-    this.hrHrvDuration = const Duration(seconds: 35),
+    this.bpDuration = const Duration(seconds: 60),
+    this.stressDuration = const Duration(seconds: 55),
+    this.hrHrvDuration = const Duration(seconds: 40),
     this.ingestInterval = const Duration(seconds: 60),
     this.hrInterval = const Duration(minutes: 10),
     this.tempInterval = const Duration(hours: 1),
@@ -62,10 +62,14 @@ class BandSessionService {
     this.onHistoryComplete,
     VitalVueProfileConfig? profileConfig,
     VitalsScheduleDurations? scheduleDurations,
+    VeepooSdk? sdk,
+    DateTime Function()? nowProvider,
   })  : profileConfig = profileConfig ?? VitalVueProfileConfig.current,
         scheduleDurations = scheduleDurations ??
             VitalsScheduleDurations.fromProfile(profileConfig ?? VitalVueProfileConfig.current),
-        _personalInfo = personalInfo {
+        _personalInfo = personalInfo,
+        _sdk = sdk ?? VeepooSdk(),
+        _now = nowProvider ?? DateTime.now {
     _rrEngine = RrEstimationEngine(
       publicationInterval: (profileConfig ?? VitalVueProfileConfig.current).rrInterval,
       isHospitalMode: (profileConfig ?? VitalVueProfileConfig.current).mode.isHospital,
@@ -89,6 +93,8 @@ class BandSessionService {
         debugPrint('[BandSession] ⚡ Auto-recovering from stalled phase: $stalledPhase');
         _schedulerTimer?.cancel();
         _schedulerTimer = null;
+        _earlyCompleteTimer?.cancel();
+        _earlyCompleteTimer = null;
         try {
           if (_activePhases.isNotEmpty && _currentPhaseIndex < _activePhases.length) {
             final current = _activePhases[_currentPhaseIndex];
@@ -123,7 +129,8 @@ class BandSessionService {
   DateTime _lastHrvTime = DateTime.now();
   DateTime _lastStressTime = DateTime.now();
 
-  final VeepooSdk _sdk = VeepooSdk();
+  final VeepooSdk _sdk;
+  final DateTime Function() _now;
 
   late final VitalConsistencyTracker _consistencyTracker;
   VitalConsistencyTracker get consistencyTracker => _consistencyTracker;
@@ -137,13 +144,44 @@ class BandSessionService {
   Timer? _hrIngestTimer;   // fires every ingestInterval → ingest current vitals
   Timer? _otherTimer;      // fires every 5 min → restart BP / SpO2 / Temp
   Timer? _watchdogTimer;   // fires every 2s → evaluates off-wrist status & vital consistency
-  Timer? _wearErrorConfirmTimer; // debounces wear errors to prevent false positives on momentary strap adjustments
+  Timer? _earlyCompleteTimer; // completes single-shot phases (BP / Stress) early once result arrives
   DateTime _lastValidPulseTime = DateTime.now();
+  int _activeNoVitalSeconds = 0; // increments ONLY while actively measuring (never during Standby)
   bool _currentPhaseHadValidVital = false;
+  bool _currentRoundHadValidVital = false;
+  bool _isFinishingPhase = false;
   int _consecutiveFailedPhases = 0;
+  int _consecutiveFailedRounds = 0;
+  int _consecutiveWearErrorPhases = 0;
+  int _phaseWearErrorCount = 0;
+  int _phaseBusyCount = 0;
+  bool _phaseCharging = false;
   Completer<void>? _historyReadCompleter;
+  bool _isHrHardwareSupported = true;
+  bool _isSpo2HardwareSupported = true;
+  bool _isBpHardwareSupported = true;
+  bool _isTempHardwareSupported = true;
+  bool _isStressHardwareSupported = true;
   bool _isBreathHardwareSupported = false;
   Timer? _bpMeasureTimer;
+
+  // Off-wrist & per-phase diagnostic logging counters (non-functional telemetry)
+  int _phasePacketCount = 0;
+  int _phaseValidCount = 0;
+  int _phaseInvalidCount = 0;
+  bool _phaseFirstValidLogged = false;
+  bool _phaseFirstInvalidLogged = false;
+  DateTime? _removedAt;
+  DateTime? _lastWatchdogLogTime;
+  int _lastLoggedWatchdogThresholdPct = -1;
+
+  String _ts() {
+    final now = _now();
+    final h = now.hour.toString().padLeft(2, '0');
+    final m = now.minute.toString().padLeft(2, '0');
+    final s = now.second.toString().padLeft(2, '0');
+    return '$h:$m:$s';
+  }
 
   // Battery-optimized scheduled round tracking (Consumer mode)
   DateTime? _lastTempScheduledTime;
@@ -157,11 +195,38 @@ class BandSessionService {
 
   final List<double> _recentRrIntervals = [];
 
+  void _resetOffWristTracking() {
+    _activeNoVitalSeconds = 0;
+    _consecutiveFailedPhases = 0;
+    _consecutiveFailedRounds = 0;
+    _consecutiveWearErrorPhases = 0;
+    _phaseWearErrorCount = 0;
+    _phaseBusyCount = 0;
+    _phaseCharging = false;
+    _currentPhaseHadValidVital = false;
+    _currentRoundHadValidVital = false;
+    _lastValidPulseTime = _now();
+    _lastLoggedWatchdogThresholdPct = -1;
+    _removedAt = null;
+  }
+
   void _confirmBandRemoved([String reason = 'hardware']) {
-    _wearErrorConfirmTimer?.cancel();
-    _wearErrorConfirmTimer = null;
     if (!_state.isRemoved) {
-      debugPrint('[BandSession] ⌚ Band removal confirmed ($reason). Setting isRemoved=true');
+      final now = _now();
+      _removedAt = now;
+      final noPulseSec = now.difference(_lastValidPulseTime).inSeconds;
+      final activePhaseName = _activePhases.isNotEmpty && _currentPhaseIndex < _activePhases.length
+          ? _activePhases[_currentPhaseIndex].name
+          : _state.activePhase;
+      debugPrint(
+        '[OffWrist][${_ts()}] 🚨 TRIGGERED isRemoved=true | reason="$reason" | mode=${profileConfig.mode.name} | '
+        'activeNoVital=${_activeNoVitalSeconds}s | noPulseWall=${noPulseSec}s | '
+        'consecFailedPhases=$_consecutiveFailedPhases | consecFailedRounds=$_consecutiveFailedRounds | '
+        'wearErrPhases=$_consecutiveWearErrorPhases | standby=$_isStandby | '
+        'phase="$activePhaseName" | cycle=${_state.cycleCount} | '
+        'lastVitals(hr=${_state.hr},spo2=${_state.spo2},rr=${_state.respiratoryRate},'
+        'temp=${_state.tempC.toStringAsFixed(1)},bp=${_state.systolic}/${_state.diastolic},stress=${_state.stress},bat=${_state.battery}%)',
+      );
       _emit(_state.copyWith(
         isRemoved: true,
         hr: 0,
@@ -173,15 +238,31 @@ class BandSessionService {
   }
 
   void _onValidVitalsReceived([String? info]) {
-    _wearErrorConfirmTimer?.cancel();
-    _wearErrorConfirmTimer = null;
+    final now = _now();
+    final hadFailedPhases = _consecutiveFailedPhases;
+    final hadFailedRounds = _consecutiveFailedRounds;
+    final prevActiveNoVital = _activeNoVitalSeconds;
     _currentPhaseHadValidVital = true;
+    _currentRoundHadValidVital = true;
     _consecutiveFailedPhases = 0;
-    _lastValidPulseTime = DateTime.now();
+    _consecutiveFailedRounds = 0;
+    _consecutiveWearErrorPhases = 0;
+    _activeNoVitalSeconds = 0;
+    _lastValidPulseTime = now;
+    _lastLoggedWatchdogThresholdPct = -1;
     if (_state.isRemoved) {
-      debugPrint('[BandSession] ⌚ Band re-worn: valid vitals received ($info). Setting isRemoved=false');
+      final removedDur = _removedAt != null ? now.difference(_removedAt!).inSeconds : -1;
+      _removedAt = null;
+      debugPrint(
+        '[OffWrist][${_ts()}] ✅ CLEARED isRemoved=false | reason="valid vital: $info" | '
+        'removedDuration=${removedDur}s | prevConsecFailed=$hadFailedPhases',
+      );
       _emit(_state.copyWith(isRemoved: false));
       onIngest(_state);
+    } else if (hadFailedPhases > 0 || hadFailedRounds > 0 || prevActiveNoVital > 0) {
+      debugPrint(
+        '[OffWrist][${_ts()}] 🔄 Pulse timer reset by "$info" (prevActiveNoVital=${prevActiveNoVital}s, cleared consecFailed=$hadFailedPhases/$hadFailedRounds)',
+      );
     }
   }
 
@@ -243,25 +324,49 @@ class BandSessionService {
     if (_state.connectionStatus != BleConnectionStatus.connected) return;
     if (_state.isEcgMeasuring) return;
 
-    final now = DateTime.now();
-    final secondsSinceValidPulse = now.difference(_lastValidPulseTime).inSeconds;
+    final now = _now();
+    // Accrue no-vital time ONLY while actively executing sensor phases (never during Standby sleep).
+    if (!_isStandby && _activePhases.isNotEmpty) {
+      _activeNoVitalSeconds += 2;
+    }
 
-    // In Hospital RPM: continuous rotation (~165s), watchdog triggers if > 270s (4.5 minutes).
-    // In Consumer: HR is sampled every 10 minutes. Watchdog allows up to 2.5 cycles (25 minutes)
-    // without valid pulse before flagging band removed.
-    final maxNoPulseSeconds = profileConfig.isHospital
-        ? 270
-        : (profileConfig.hrInterval.inSeconds * 2 + 300);
+    final maxActiveNoVitalSeconds = profileConfig.isHospital ? 270 : 300;
+    final pct = maxActiveNoVitalSeconds > 0
+        ? ((_activeNoVitalSeconds * 100) ~/ maxActiveNoVitalSeconds)
+        : 0;
+    final milestone = pct >= 90 ? 90 : (pct >= 75 ? 75 : (pct >= 50 ? 50 : (pct >= 25 ? 25 : 0)));
+    final periodicDue = _lastWatchdogLogTime == null || now.difference(_lastWatchdogLogTime!).inSeconds >= 60;
+    if (periodicDue || milestone > _lastLoggedWatchdogThresholdPct) {
+      _lastWatchdogLogTime = now;
+      if (milestone > _lastLoggedWatchdogThresholdPct) {
+        _lastLoggedWatchdogThresholdPct = milestone;
+      }
+      final activePhaseName = _activePhases.isNotEmpty && _currentPhaseIndex < _activePhases.length
+          ? _activePhases[_currentPhaseIndex].name
+          : _state.activePhase;
+      final wallNoPulse = now.difference(_lastValidPulseTime).inSeconds;
+      debugPrint(
+        '[OffWrist][Watchdog][${_ts()}] isRemoved=${_state.isRemoved} | '
+        'activeNoVital=${_activeNoVitalSeconds}s/${maxActiveNoVitalSeconds}s ($pct%) | wallNoPulse=${wallNoPulse}s | '
+        'consecPhases=$_consecutiveFailedPhases consecRounds=$_consecutiveFailedRounds wearErrPhases=$_consecutiveWearErrorPhases | '
+        'standby=$_isStandby | phase="$activePhaseName" | cycle=${_state.cycleCount}',
+      );
+    }
 
-    if (secondsSinceValidPulse > maxNoPulseSeconds && !_state.isRemoved) {
-      debugPrint('[BandSession] ⚠️ WATCHDOG EXPIRED: No valid vitals for ${secondsSinceValidPulse}s. Flagging band as removed.');
-      _confirmBandRemoved('watchdog_expired (${secondsSinceValidPulse}s no vitals)');
+    final watchdogTriggered = profileConfig.isHospital
+        ? _activeNoVitalSeconds >= maxActiveNoVitalSeconds
+        : (!_isStandby &&
+            _activeNoVitalSeconds >= maxActiveNoVitalSeconds &&
+            (_consecutiveFailedRounds >= 1 || _consecutiveFailedPhases >= 4));
+    if (watchdogTriggered && !_state.isRemoved) {
+      debugPrint('[OffWrist][${_ts()}] ⚠️ WATCHDOG EXPIRED: ${_activeNoVitalSeconds}s active no-vitals (limit=${maxActiveNoVitalSeconds}s).');
+      _confirmBandRemoved('watchdog_expired (${_activeNoVitalSeconds}s active no vitals)');
     }
 
     // 24/7 Vital Consistency & Anomaly Watchdog evaluation
     final currentDuration = _activePhases.isNotEmpty && _currentPhaseIndex < _activePhases.length
         ? _activePhases[_currentPhaseIndex].duration
-        : const Duration(seconds: 35);
+        : const Duration(seconds: 40);
 
     _consistencyTracker.evaluateConsistency(
       isConnected: _state.connectionStatus == BleConnectionStatus.connected,
@@ -294,6 +399,12 @@ class BandSessionService {
     return true;
   }
 
+  @visibleForTesting
+  void handleEventForTesting(Map<String, dynamic> event) => _onEvent(event);
+
+  @visibleForTesting
+  void tickWatchdogForTesting() => _tickWatchdog();
+
   void _onEvent(Map<String, dynamic> event) {
     final type = event['type'] as String?;
     if (type == null) return;
@@ -302,10 +413,13 @@ class BandSessionService {
     switch(type) {
       case 'connectionState':
         final state = event['state'] as int;
-        debugPrint('[BandSession] connectionState event: state=$state');
-        if (state == 0) { // Code.STATUS_DISCONNECT
+        final isDisconnect = state == 0 || state == 32; // DEV_DISCONNECTED / STATUS_DISCONNECTED
+        final isConnect = state == 1 || state == 2 || state == 16; // DEV_CONNECTING / DEV_CONNECTED / STATUS_CONNECTED
+        final handled = isDisconnect ? 'DISCONNECT' : (isConnect ? 'CONNECTED' : 'IGNORED');
+        debugPrint('[BandSession][${_ts()}] connectionState state=$state -> $handled');
+        if (isDisconnect) {
             _handleDisconnect();
-        } else if (state == 1 || state == 2) { // Code.STATUS_CONNECTED
+        } else if (isConnect) {
             _emit(_state.copyWith(
               connectionStatus: BleConnectionStatus.connected,
               clearError: true,
@@ -313,8 +427,23 @@ class BandSessionService {
             // Do NOT call _runInitPhase() here. Wait for notifyState.
         }
         break;
+      case 'deviceSupport':
+        _isHrHardwareSupported = event['hr'] as bool? ?? true;
+        _isSpo2HardwareSupported = event['spo2'] as bool? ?? true;
+        _isBpHardwareSupported = event['bp'] as bool? ?? true;
+        _isTempHardwareSupported = event['temp'] as bool? ?? true;
+        _isStressHardwareSupported = event['stress'] as bool? ?? true;
+        if (event.containsKey('breath')) {
+          _isBreathHardwareSupported = event['breath'] as bool? ?? false;
+        }
+        debugPrint(
+          '[BandSession][${_ts()}] deviceSupport updated: hr=$_isHrHardwareSupported spo2=$_isSpo2HardwareSupported '
+          'bp=$_isBpHardwareSupported temp=$_isTempHardwareSupported stress=$_isStressHardwareSupported '
+          'breath=$_isBreathHardwareSupported checkWear=${event['checkWear']} wearDetect=${event['wearDetectStatus']}',
+        );
+        break;
       case 'notifyState':
-        debugPrint('[BandSession] notifyState event received → starting init phase');
+        debugPrint('[BandSession][${_ts()}] notifyState state=${event['state']} → starting init phase');
         // Fallback: ensure the connection status is set to connected so the scheduler runs
         _emit(_state.copyWith(
           connectionStatus: BleConnectionStatus.connected,
@@ -325,8 +454,13 @@ class BandSessionService {
       case 'heartRate':
         final hrVal = event['value'] as int;
         final isValid = hrVal > 20 && hrVal < 250;
-        debugPrint('[BandSession] ❤️  heartRate=$hrVal (valid: $isValid)');
+        _phasePacketCount++;
         if (isValid) {
+          _phaseValidCount++;
+          if (!_phaseFirstValidLogged) {
+            _phaseFirstValidLogged = true;
+            debugPrint('[BandSession][${_ts()}] ❤️ HR first valid=$hrVal');
+          }
           _onValidVitalsReceived('HR $hrVal bpm');
           _consistencyTracker.recordVitalReading('hr', hrVal);
           _lastHrTime = DateTime.now();
@@ -347,25 +481,47 @@ class BandSessionService {
           } else {
             _emit(_state.copyWith(hr: hrVal, isRemoved: false));
           }
+        } else {
+          _phaseInvalidCount++;
+          if (!_phaseFirstInvalidLogged) {
+            _phaseFirstInvalidLogged = true;
+            debugPrint('[BandSession][${_ts()}] ⚠️ HR invalid val=$hrVal');
+          }
         }
         break;
       case 'spo2':
         final spo2Val = event['value'] as int;
         final isValid = spo2Val > 50 && spo2Val <= 100;
-        debugPrint('[BandSession] 🩸 spo2=$spo2Val (valid: $isValid)');
+        _phasePacketCount++;
         if (isValid) {
+          _phaseValidCount++;
+          if (!_phaseFirstValidLogged) {
+            _phaseFirstValidLogged = true;
+            debugPrint('[BandSession][${_ts()}] 🩸 SpO2 first valid=$spo2Val%');
+          }
           _onValidVitalsReceived('SpO2 $spo2Val%');
           _consistencyTracker.recordVitalReading('spo2', spo2Val);
           _lastSpo2Time = DateTime.now();
           _rrEngine.addSpo2(spo2Val);
           _emit(_state.copyWith(spo2: spo2Val, isRemoved: false));
+        } else {
+          _phaseInvalidCount++;
+          if (!_phaseFirstInvalidLogged) {
+            _phaseFirstInvalidLogged = true;
+            debugPrint('[BandSession][${_ts()}] ⚠️ SpO2 invalid val=$spo2Val');
+          }
         }
         break;
       case 'respiratoryRate':
         final rrVal = event['value'] as int? ?? 0;
         final isValid = rrVal >= 5 && rrVal <= 60;
-        debugPrint('[BandSession] 🫁 respiratoryRate=$rrVal (valid: $isValid)');
+        _phasePacketCount++;
         if (isValid) {
+          _phaseValidCount++;
+          if (!_phaseFirstValidLogged) {
+            _phaseFirstValidLogged = true;
+            debugPrint('[BandSession][${_ts()}] 🫁 RR first valid=$rrVal rpm');
+          }
           _onValidVitalsReceived('RR $rrVal rpm');
           _consistencyTracker.recordVitalReading('rr', rrVal);
           _lastRrTime = DateTime.now();
@@ -378,6 +534,12 @@ class BandSessionService {
             rrSource: publishedRr?.source ?? 'hardware_sensor',
             isRemoved: false,
           ));
+        } else {
+          _phaseInvalidCount++;
+          if (!_phaseFirstInvalidLogged) {
+            _phaseFirstInvalidLogged = true;
+            debugPrint('[BandSession][${_ts()}] ⚠️ RR invalid val=$rrVal');
+          }
         }
         break;
       case 'bloodPressure':
@@ -385,18 +547,23 @@ class BandSessionService {
         final dia = event['dia'] as int;
         // Veepoo SDK docs: systolic range [60-300], diastolic range [20-200]
         final isValid = sys >= 60 && dia >= 20;
-        debugPrint('[BandSession] 💉 bp=$sys/$dia (valid: $isValid)');
+        _phasePacketCount++;
+        debugPrint('[BandSession][${_ts()}] 💉 bp=$sys/$dia (valid: $isValid)');
         if (isValid) {
+          _phaseValidCount++;
           _onValidVitalsReceived('BP $sys/$dia');
           _consistencyTracker.recordVitalReading('bp', sys);
-          _lastBpTime = DateTime.now();
+          _lastBpTime = _now();
           _emit(_state.copyWith(systolic: sys, diastolic: dia, isRemoved: false));
+          _scheduleEarlyPhaseFinish('Blood Pressure');
+        } else {
+          _phaseInvalidCount++;
         }
         break;
       case 'temperature':
         final tempVal = (event['value'] as num).toDouble();
         final tempBaseVal = (event['valueBase'] as num?)?.toDouble() ?? 0.0;
-        debugPrint('[BandSession] 🌡️  bodyTemp=$tempVal skinTemp=$tempBaseVal');
+        _phasePacketCount++;
         
         double? validBodyTemp;
         double? validSkinTemp;
@@ -407,6 +574,19 @@ class BandSessionService {
         }
         if (tempBaseVal > 30.0 && tempBaseVal < 45.0) {
           validSkinTemp = tempBaseVal;
+        }
+        if (validBodyTemp != null || validSkinTemp != null) {
+          _phaseValidCount++;
+          if (!_phaseFirstValidLogged) {
+            _phaseFirstValidLogged = true;
+            debugPrint('[BandSession][${_ts()}] 🌡️ Temp first valid core=${tempVal.toStringAsFixed(1)} skin=${tempBaseVal.toStringAsFixed(1)}');
+          }
+        } else {
+          _phaseInvalidCount++;
+          if (!_phaseFirstInvalidLogged) {
+            _phaseFirstInvalidLogged = true;
+            debugPrint('[BandSession][${_ts()}] ⚠️ Temp out-of-range core=$tempVal skin=$tempBaseVal');
+          }
         }
         // Note: Temperature sensor does not measure pulse and retains heat after removal.
         // It must NOT reset _lastValidPulseTime or clear isRemoved.
@@ -419,7 +599,7 @@ class BandSessionService {
         final stepsVal = event['step'] as int? ?? 0;
         final disVal = (event['distance'] as num?)?.toDouble() ?? 0.0;
         final kcalVal = (event['calories'] as num?)?.toDouble() ?? 0.0;
-        debugPrint('[BandSession] 🏃 sportData: steps=$stepsVal dis=$disVal kcal=$kcalVal');
+        debugPrint('[BandSession][${_ts()}] 🏃 sportData: steps=$stepsVal dis=$disVal kcal=$kcalVal');
         _rrEngine.addMotion(stepsVal);
         _emit(_state.copyWith(
           steps: stepsVal,
@@ -429,41 +609,67 @@ class BandSessionService {
         break;
       case 'hrv':
         final hrvVal = event['value'] as int? ?? 0;
-        debugPrint('[BandSession] 💓 hrv=$hrvVal');
+        _phasePacketCount++;
+        debugPrint('[BandSession][${_ts()}] 💓 hrv=$hrvVal');
         if (hrvVal > 0) {
+          _phaseValidCount++;
           _onValidVitalsReceived('HRV $hrvVal ms');
           _consistencyTracker.recordVitalReading('hrv', hrvVal);
           _lastHrvTime = DateTime.now();
           _rrEngine.addHrv(hrvVal);
           _emit(_state.copyWith(hrv: hrvVal, isRemoved: false));
+        } else {
+          _phaseInvalidCount++;
         }
         break;
       case 'stress':
         final stressVal = event['value'] as int? ?? 0;
-        debugPrint('[BandSession] ☯️ stress=$stressVal');
+        _phasePacketCount++;
+        debugPrint('[BandSession][${_ts()}] ☯️ stress=$stressVal');
         if (stressVal > 0) {
+          _phaseValidCount++;
           _onValidVitalsReceived('Stress $stressVal');
           _consistencyTracker.recordVitalReading('stress', stressVal);
-          _lastStressTime = DateTime.now();
+          _lastStressTime = _now();
           _emit(_state.copyWith(stress: stressVal, isRemoved: false));
+          _scheduleEarlyPhaseFinish('Stress');
+        } else {
+          _phaseInvalidCount++;
         }
         break;
       case 'battery':
         final batteryVal = event['value'] as int? ?? 0;
-        debugPrint('[BandSession] 🔋 battery=$batteryVal%');
+        debugPrint('[BandSession][${_ts()}] 🔋 battery=$batteryVal%');
         if (batteryVal > 0) {
           _emit(_state.copyWith(battery: batteryVal));
         }
         break;
       case 'wearError':
-        debugPrint('[BandSession] ℹ️ wearError event received (ignored in favor of multi-phase vital verification)');
+        final sensor = event['sensor'] as String? ?? 'unknown';
+        final reason = event['reason'] as String? ?? 'wear_error';
+        final isCharging = event['isCharging'] as bool? ?? false;
+        _phasePacketCount++;
+        _phaseWearErrorCount++;
+        if (isCharging) _phaseCharging = true;
+        if (!_phaseFirstInvalidLogged) {
+          _phaseFirstInvalidLogged = true;
+          debugPrint('[OffWrist][${_ts()}] ⚠️ Hardware wearError sensor=$sensor reason=$reason isCharging=$isCharging (count=$_phaseWearErrorCount)');
+        }
+        break;
+      case 'sensorBusy':
+        _phasePacketCount++;
+        _phaseBusyCount++;
         break;
       case 'checkWear':
-        // Legacy event handler kept for compatibility
+        // Legacy event handler kept only for explicit removal reports
         final isRemovedVal = event['isRemoved'] as bool? ?? false;
+        debugPrint('[OffWrist][${_ts()}] ℹ️ native checkWear event=$event (isRemovedVal=$isRemovedVal, current=${_state.isRemoved})');
         if (isRemovedVal && !_state.isRemoved) {
           _confirmBandRemoved('checkWear');
         }
+        break;
+      case 'checkWearStatus':
+        debugPrint('[OffWrist][${_ts()}] ℹ️ native checkWearStatus event=$event');
         break;
       case 'sleepData':
         final total = event['totalSleepMinutes'] as int? ?? 0;
@@ -635,20 +841,27 @@ class BandSessionService {
   }
 
   Timer? _schedulerTimer;
-  int _cyclePhase = 0;
 
   void _runInitPhase() async {
-    debugPrint('[BandSession] ── INIT PHASE START ──');
+    _resetOffWristTracking();
+    if (_state.isRemoved) {
+      _emit(_state.copyWith(isRemoved: false));
+    }
 
-    debugPrint('[BandSession] Step 1: confirmDevicePwd...');
+    final watchdogSec = profileConfig.isHospital ? 270 : 300;
+    final standbyMin = profileConfig.hrInterval.inMinutes;
+    debugPrint(
+      '[BandSession][${_ts()}] ── INIT START (mode=${profileConfig.mode.name}, hrInt=${profileConfig.hrInterval.inSeconds}s, '
+      'ingestInt=${scheduleDurations.ingestInterval.inSeconds}s, activeWatchdog=${watchdogSec}s, standby=${standbyMin}m) ──',
+    );
+
     final ok = await _sdk.confirmDevicePwd("0000");
-    debugPrint('[BandSession] Step 1 result: pwd=${ok ? "✅ OK" : "❌ FAILED"}');
+    debugPrint('[BandSession][${_ts()}] Init pwd=${ok ? "OK" : "FAILED"}');
     if (!ok) {
-        debugPrint('[BandSession] ❌ Password verification failed! Aborting init.');
+        debugPrint('[BandSession][${_ts()}] ❌ Password verification failed! Aborting init.');
         return;
     }
     
-    debugPrint('[BandSession] Step 2: syncPersonInfo sex=${_personalInfo.sex} height=${_personalInfo.heightCm} weight=${_personalInfo.weightKg} age=${_personalInfo.age}');
     final infoOk = await _sdk.syncPersonInfo(
       sex: _personalInfo.sex,
       height: _personalInfo.heightCm,
@@ -656,10 +869,9 @@ class BandSessionService {
       age: _personalInfo.age,
       targetStep: 8000,
     );
-    debugPrint('[BandSession] Step 2 result: personInfo=${infoOk ? "✅ OK" : "⚠️ FAILED (non-fatal)"}');
+    debugPrint('[BandSession][${_ts()}] Init personInfo=${infoOk ? "OK" : "FAILED"} (sex=${_personalInfo.sex}, h=${_personalInfo.heightCm}, w=${_personalInfo.weightKg}, age=${_personalInfo.age})');
     
     try {
-      debugPrint('[BandSession] Step 3: Enabling 24/7 background auto detection (SpO2, RR, Temp, BP, HRV)...');
       await _sdk.enableAutoDetectSettings(
         isConsumer: profileConfig.isConsumer,
         autoBp: profileConfig.isHospital,
@@ -668,34 +880,33 @@ class BandSessionService {
 
       try {
         _isBreathHardwareSupported = await _sdk.isBreathSupported();
-        debugPrint('[BandSession] Breath hardware supported: $_isBreathHardwareSupported');
+        debugPrint('[BandSession][${_ts()}] Init breathSupported=$_isBreathHardwareSupported');
       } catch (_) {
         _isBreathHardwareSupported = false;
       }
 
-      debugPrint('[BandSession] Step 4: Reading battery level...');
       await _sdk.readBattery();
       await Future<void>.delayed(const Duration(milliseconds: 600));
 
-      debugPrint('[BandSession] Step 5: Reading step counter...');
       await _sdk.readSportStep();
       await Future<void>.delayed(const Duration(milliseconds: 600));
 
-      debugPrint('[BandSession] Step 6: Reading 5-minute historical origin vitals from band (all days)...');
+      debugPrint('[BandSession][${_ts()}] Init reading historical origin data...');
       _historyReadCompleter = Completer<void>();
       await _sdk.readOriginData(day: -1);
-      // Wait for historical dump to complete before starting live rotation so BLE bus is quiet
+      // Allow up to 35s for historical origin dump to finish before launching live sensors
       try {
-        await _historyReadCompleter?.future.timeout(const Duration(seconds: 15));
+        await _historyReadCompleter?.future.timeout(const Duration(seconds: 35));
       } catch (_) {
-        debugPrint('[BandSession] ⏱ Historical read wait finished/timed out; starting live scheduler');
+        debugPrint('[BandSession][${_ts()}] ⏱ Historical read timed out; settling BLE before live scheduler');
+        await Future<void>.delayed(const Duration(milliseconds: 1000));
       }
     } catch (e) {
-      debugPrint('[BandSession] Error reading init status/vitals: $e');
+      debugPrint('[BandSession][${_ts()}] Error during init status/vitals: $e');
     }
 
     // Start watchdog timer and sequential rotation scheduler
-    _lastValidPulseTime = DateTime.now();
+    _resetOffWristTracking();
     _watchdogTimer?.cancel();
     _watchdogTimer =
         Timer.periodic(const Duration(seconds: 2), (_) => _tickWatchdog());
@@ -714,15 +925,15 @@ class BandSessionService {
     _hrIngestTimer = Timer.periodic(scheduleDurations.ingestInterval, (_) async {
       if (_state.connectionStatus == BleConnectionStatus.connected) {
         try {
-          debugPrint('[BandSession] ⏱ Routine ingest (${scheduleDurations.ingestInterval.inSeconds}s): hr=${_state.hr} spo2=${_state.spo2} rr=${_state.respiratoryRate} temp=${_state.tempC} bp=${_state.systolic}/${_state.diastolic} hrv=${_state.hrv} stress=${_state.stress} steps=${_state.steps} battery=${_state.battery}% isRemoved=${_state.isRemoved} sleep=${_state.totalSleepMinutes}m');
+          debugPrint('[BandSession][${_ts()}] ⏱ Routine ingest: hr=${_state.hr} spo2=${_state.spo2} rr=${_state.respiratoryRate} temp=${_state.tempC.toStringAsFixed(1)} bp=${_state.systolic}/${_state.diastolic} hrv=${_state.hrv} stress=${_state.stress} steps=${_state.steps} bat=${_state.battery}% isRemoved=${_state.isRemoved}');
           await onIngest(_state);
         } catch (e) {
-          debugPrint('[BandSession] ⚠️ Error during routine ingest: $e');
+          debugPrint('[BandSession][${_ts()}] ⚠️ Error during routine ingest: $e');
         }
       }
     });
 
-    debugPrint('[BandSession] ── INIT PHASE COMPLETE ──');
+    debugPrint('[BandSession][${_ts()}] ── INIT COMPLETE ──');
   }
 
   void _pollAndEmitRr({bool force = false}) {
@@ -751,15 +962,18 @@ class BandSessionService {
     } catch (_) {}
   }
 
+  Future<void> _startSensorPhase(Future<void> Function() startFn) async {
+    await _stopAllSensors();
+    await Future.delayed(const Duration(milliseconds: 1200));
+    if (_state.connectionStatus != BleConnectionStatus.connected) return;
+    await startFn();
+  }
+
   _MeasurementPhase _buildHrPhase() {
     return _MeasurementPhase(
       name: 'Heart Rate & HRV',
       duration: scheduleDurations.hrHrvDuration,
-      start: () async {
-        await _stopAllSensors();
-        await Future.delayed(const Duration(milliseconds: 600));
-        await _sdk.startDetectHeart();
-      },
+      start: () => _startSensorPhase(() => _sdk.startDetectHeart()),
       stop: () async {
         await _sdk.stopDetectHeart();
         _pollAndEmitRr();
@@ -771,11 +985,7 @@ class BandSessionService {
     return _MeasurementPhase(
       name: 'SpO2',
       duration: scheduleDurations.spo2Duration,
-      start: () async {
-        await _stopAllSensors();
-        await Future.delayed(const Duration(milliseconds: 600));
-        await _sdk.startDetectSPO2();
-      },
+      start: () => _startSensorPhase(() => _sdk.startDetectSPO2()),
       stop: () async {
         await _sdk.stopDetectSPO2();
         _pollAndEmitRr();
@@ -787,11 +997,7 @@ class BandSessionService {
     return _MeasurementPhase(
       name: 'Respiration',
       duration: scheduleDurations.breathDuration,
-      start: () async {
-        await _stopAllSensors();
-        await Future.delayed(const Duration(milliseconds: 600));
-        await _sdk.startDetectBreath();
-      },
+      start: () => _startSensorPhase(() => _sdk.startDetectBreath()),
       stop: () async {
         await _sdk.stopDetectBreath();
         _pollAndEmitRr(force: true);
@@ -803,11 +1009,7 @@ class BandSessionService {
     return _MeasurementPhase(
       name: 'Temperature',
       duration: scheduleDurations.tempDuration,
-      start: () async {
-        await _stopAllSensors();
-        await Future.delayed(const Duration(milliseconds: 600));
-        await _sdk.startDetectTemp();
-      },
+      start: () => _startSensorPhase(() => _sdk.startDetectTemp()),
       stop: () async {
         await _sdk.stopDetectTemp();
       },
@@ -818,11 +1020,7 @@ class BandSessionService {
     return _MeasurementPhase(
       name: 'Blood Pressure',
       duration: scheduleDurations.bpDuration,
-      start: () async {
-        await _stopAllSensors();
-        await Future.delayed(const Duration(milliseconds: 600));
-        await _sdk.startDetectBP();
-      },
+      start: () => _startSensorPhase(() => _sdk.startDetectBP()),
       stop: () async {
         await _sdk.stopDetectBP();
       },
@@ -833,11 +1031,7 @@ class BandSessionService {
     return _MeasurementPhase(
       name: 'Stress',
       duration: scheduleDurations.stressDuration,
-      start: () async {
-        await _stopAllSensors();
-        await Future.delayed(const Duration(milliseconds: 600));
-        await _sdk.startDetectPressure();
-      },
+      start: () => _startSensorPhase(() => _sdk.startDetectPressure()),
       stop: () async {
         await _sdk.stopDetectPressure();
         _pollAndEmitRr();
@@ -845,49 +1039,78 @@ class BandSessionService {
     );
   }
 
+  void _appendSupportedPhases(
+    List<_MeasurementPhase> phases, {
+    required bool includeBreath,
+    required bool includeTemp,
+    required bool includeBp,
+    required bool includeStress,
+  }) {
+    if (_isHrHardwareSupported) {
+      phases.add(_buildHrPhase());
+    }
+    if (_isSpo2HardwareSupported) {
+      phases.add(_buildSpo2Phase());
+    }
+    if (includeBreath && _isBreathHardwareSupported) {
+      phases.add(_buildBreathPhase());
+    }
+    if (includeTemp && _isTempHardwareSupported) {
+      phases.add(_buildTempPhase());
+    }
+    if (includeBp && _isBpHardwareSupported) {
+      phases.add(_buildBpPhase());
+    }
+    if (includeStress && _isStressHardwareSupported) {
+      phases.add(_buildStressPhase());
+    }
+    if (phases.isEmpty) {
+      phases.add(_buildHrPhase());
+    }
+  }
+
   List<_MeasurementPhase> _buildPhasesForCurrentRound() {
-    final now = DateTime.now();
+    final now = _now();
+    final phases = <_MeasurementPhase>[];
 
-    // In Hospital RPM mode: continuous rotation of all parameters
+    // In Hospital RPM mode: continuous rotation of all supported parameters
     if (profileConfig.isHospital) {
-      final phases = <_MeasurementPhase>[
-        _buildHrPhase(),
-        _buildSpo2Phase(),
-      ];
-      if (_isBreathHardwareSupported) {
-        phases.add(_buildBreathPhase());
-      }
-      phases.add(_buildTempPhase());
-      phases.add(_buildBpPhase());
-      phases.add(_buildStressPhase());
+      _appendSupportedPhases(
+        phases,
+        includeBreath: true,
+        includeTemp: true,
+        includeBp: true,
+        includeStress: true,
+      );
       return phases;
     }
 
-    // In Consumer mode:
-    // 1. Initial Round on Connect: Measure ALL vitals to establish a complete verified baseline immediately
+    // When band is currently Off-Wrist in Consumer mode, run fast HR+SpO2 spot check to recover quickly
+    if (_state.isRemoved) {
+      _appendSupportedPhases(
+        phases,
+        includeBreath: false,
+        includeTemp: false,
+        includeBp: false,
+        includeStress: false,
+      );
+      return phases;
+    }
+
+    // 1. Initial Round on Connect: Measure ALL supported vitals to establish baseline
     if (_isInitialCycle) {
-      debugPrint('[BandSession] ⚡ Initial Round: Measuring ALL vitals (HR, SpO2, RR, Temp, BP, Stress) with least time possible...');
-      final phases = <_MeasurementPhase>[
-        _buildHrPhase(),
-        _buildSpo2Phase(),
-      ];
-      if (_isBreathHardwareSupported) {
-        phases.add(_buildBreathPhase());
-      }
-      phases.add(_buildTempPhase());
-      phases.add(_buildBpPhase());
-      phases.add(_buildStressPhase());
+      debugPrint('[BandSession] ⚡ Initial Round: Measuring ALL supported vitals...');
+      _appendSupportedPhases(
+        phases,
+        includeBreath: true,
+        includeTemp: true,
+        includeBp: true,
+        includeStress: true,
+      );
       return phases;
     }
 
-    // 2. Routine Scheduled Cycles:
-    // HR, HRV & SpO2: every 10 minutes (always included in routine round)
-    final phases = <_MeasurementPhase>[
-      _buildHrPhase(),
-      _buildSpo2Phase(),
-    ];
-
-    // Respiration & Temperature: every 1 hour (>= 50 minutes since last round or not yet set)
+    // 2. Routine Scheduled Cycles (Consumer mode)
     final tempDue = _state.tempC <= 0.0 ||
         _lastTempScheduledTime == null ||
         now.difference(_lastTempScheduledTime!) >= (scheduleDurations.tempInterval - const Duration(minutes: 5));
@@ -896,35 +1119,32 @@ class BandSessionService {
         _lastRrScheduledTime == null ||
         now.difference(_lastRrScheduledTime!) >= (scheduleDurations.rrInterval - const Duration(minutes: 5));
 
-    if (rrDue && _isBreathHardwareSupported) {
-      phases.add(_buildBreathPhase());
-    }
-    if (tempDue) {
-      phases.add(_buildTempPhase());
-    }
-
-    // Blood Pressure: every 4 hours (>= 230 minutes since last measurement, or if null)
     final bpDue = _state.systolic == null ||
         _lastBpScheduledTime == null ||
         now.difference(_lastBpScheduledTime!) >= (scheduleDurations.bpInterval - const Duration(minutes: 10));
 
-    if (bpDue) {
-      phases.add(_buildBpPhase());
-    }
-
-    // Stress: synchronized with HR / HRV (every 10 minutes)
-    phases.add(_buildStressPhase());
+    _appendSupportedPhases(
+      phases,
+      includeBreath: rrDue,
+      includeTemp: tempDue,
+      includeBp: bpDue,
+      includeStress: true,
+    );
 
     return phases;
   }
 
   void _startScheduler() async {
     _schedulerTimer?.cancel();
+    _schedulerTimer = null;
+    _earlyCompleteTimer?.cancel();
+    _earlyCompleteTimer = null;
     _isStandby = false;
+    _isFinishingPhase = false;
     _currentPhaseIndex = 0;
     _isInitialCycle = true;
-    // Allow BLE bus to settle for 500ms before starting initial measurement round
-    await Future.delayed(const Duration(milliseconds: 500));
+    // Allow BLE bus to settle for 800ms before starting initial measurement round
+    await Future.delayed(const Duration(milliseconds: 800));
     _startNextRound();
   }
 
@@ -932,12 +1152,26 @@ class BandSessionService {
     if (_state.connectionStatus != BleConnectionStatus.connected) return;
 
     _isStandby = false;
-    _roundStartTime = DateTime.now();
+    _isFinishingPhase = false;
+    _currentRoundHadValidVital = false;
+    _roundStartTime = _now();
     _activePhases = _buildPhasesForCurrentRound();
     _currentPhaseIndex = 0;
 
-    debugPrint('[BandSession] 🚀 Starting measurement round (${_activePhases.length} phases, initial: $_isInitialCycle)');
+    debugPrint('[BandSession][${_ts()}] 🚀 Starting round (${_activePhases.length} phases, initial=$_isInitialCycle): ${_activePhases.map((p) => p.name).join(" -> ")}');
     _runNextPhase();
+  }
+
+  void _scheduleEarlyPhaseFinish(String phaseName) {
+    if (_isFinishingPhase || _activePhases.isEmpty || _currentPhaseIndex >= _activePhases.length) return;
+    final current = _activePhases[_currentPhaseIndex];
+    if (current.name != phaseName) return;
+    if (_earlyCompleteTimer != null) return;
+    debugPrint('[BandSession][${_ts()}] ⚡ $phaseName received valid result — finishing phase in 1.5s');
+    _earlyCompleteTimer = Timer(const Duration(milliseconds: 1500), () {
+      _earlyCompleteTimer = null;
+      _finishCurrentPhase(current);
+    });
   }
 
   void _runNextPhase() async {
@@ -949,59 +1183,122 @@ class BandSessionService {
     }
 
     final current = _activePhases[_currentPhaseIndex];
-    debugPrint('[BandSession] 🔄 Scheduler Phase [${_currentPhaseIndex + 1}/${_activePhases.length}]: ${current.name} (duration: ${current.duration.inSeconds}s)');
+    debugPrint('[BandSession][${_ts()}] 🔄 Phase [${_currentPhaseIndex + 1}/${_activePhases.length}] Start: ${current.name} (${current.duration.inSeconds}s)');
+    _isFinishingPhase = false;
+    _earlyCompleteTimer?.cancel();
+    _earlyCompleteTimer = null;
     _currentPhaseHadValidVital = false;
+    _phaseWearErrorCount = 0;
+    _phaseBusyCount = 0;
+    _phaseCharging = false;
+    _phasePacketCount = 0;
+    _phaseValidCount = 0;
+    _phaseInvalidCount = 0;
+    _phaseFirstValidLogged = false;
+    _phaseFirstInvalidLogged = false;
     _consistencyTracker.recordPhaseStart(current.name, current.duration);
 
     try {
       await current.start();
     } catch (e) {
-      debugPrint('[BandSession] Error starting phase ${current.name}: $e');
+      debugPrint('[BandSession][${_ts()}] Error starting phase ${current.name}: $e');
     }
+    if (_state.connectionStatus != BleConnectionStatus.connected) return;
 
     _schedulerTimer?.cancel();
-    _schedulerTimer = Timer(current.duration, () async {
-      try {
-        await current.stop();
-      } catch (e) {
-        debugPrint('[BandSession] Error stopping phase ${current.name}: $e');
-      }
-
-      // Check if this phase recorded valid vitals (skip Temperature as it is non-pulsatile)
-      if (current.name != 'Temperature') {
-        if (!_currentPhaseHadValidVital) {
-          _consecutiveFailedPhases++;
-          debugPrint('[BandSession] ⚠️ Phase ${current.name} ended with NO valid vitals (consecutive failed phases: $_consecutiveFailedPhases)');
-          final elapsed = DateTime.now().difference(_lastValidPulseTime).inSeconds;
-          final maxNoPulse = profileConfig.isHospital ? 180 : (profileConfig.hrInterval.inSeconds * 2);
-          if (_consecutiveFailedPhases >= 4 && elapsed >= maxNoPulse && !_state.isRemoved) {
-            _confirmBandRemoved('no vitals across $_consecutiveFailedPhases consecutive phases (${elapsed}s elapsed)');
-          }
-        } else {
-          _consecutiveFailedPhases = 0;
-        }
-      }
-
-      // Record consistency metrics for completed phase
-      _consistencyTracker.recordPhaseEnd(current.name, hadValidVital: _currentPhaseHadValidVital);
-
-      // Trigger an immediate ingest after each phase completes to persist new values right away
-      if (_state.connectionStatus == BleConnectionStatus.connected) {
-        try {
-          debugPrint('[BandSession] ⏱ Immediate ingest post-${current.name} completion');
-          await onIngest(_state);
-        } catch (e) {
-          debugPrint('[BandSession] ⚠️ Ingest error post-phase: $e');
-        }
-      }
-
-      _currentPhaseIndex++;
-      _runNextPhase();
+    _schedulerTimer = Timer(current.duration, () {
+      _finishCurrentPhase(current);
     });
   }
 
+  Future<void> _finishCurrentPhase(_MeasurementPhase current) async {
+    if (_isFinishingPhase) return;
+    if (_activePhases.isEmpty ||
+        _currentPhaseIndex >= _activePhases.length ||
+        !identical(_activePhases[_currentPhaseIndex], current)) {
+      return;
+    }
+    _isFinishingPhase = true;
+    _schedulerTimer?.cancel();
+    _schedulerTimer = null;
+    _earlyCompleteTimer?.cancel();
+    _earlyCompleteTimer = null;
+
+    try {
+      await current.stop();
+    } catch (e) {
+      debugPrint('[BandSession][${_ts()}] Error stopping phase ${current.name}: $e');
+    }
+
+    // Check if this phase recorded valid vitals (skip Temperature as it is non-pulsatile)
+    if (current.name != 'Temperature') {
+      final isBusyOnly =
+          !_currentPhaseHadValidVital && _phaseBusyCount > 0 && _phaseWearErrorCount == 0;
+      if (_currentPhaseHadValidVital) {
+        _consecutiveFailedPhases = 0;
+        _consecutiveWearErrorPhases = 0;
+      } else if (_phaseCharging && !_state.isRemoved) {
+        _consecutiveFailedPhases++;
+        _consecutiveWearErrorPhases++;
+        _confirmBandRemoved('device_charging (${current.name})');
+      } else if (isBusyOnly) {
+        debugPrint(
+          '[OffWrist][${_ts()}] ⏳ Phase "${current.name}" sensor BUSY ($_phaseBusyCount) — not counting toward off-wrist',
+        );
+      } else {
+        _consecutiveFailedPhases++;
+        final hasSustainedWearError = _phaseWearErrorCount >= 2 ||
+            (_phaseWearErrorCount >= 1 &&
+                (current.name == 'Blood Pressure' || current.name == 'Stress'));
+        if (hasSustainedWearError) {
+          _consecutiveWearErrorPhases++;
+        } else {
+          _consecutiveWearErrorPhases = 0;
+        }
+
+        if (_consecutiveWearErrorPhases >= 2 && !_state.isRemoved) {
+          _confirmBandRemoved(
+            'hardware_wear_error ($_consecutiveWearErrorPhases consecutive phases)',
+          );
+        } else if (profileConfig.isHospital &&
+            _consecutiveFailedPhases >= 4 &&
+            _activeNoVitalSeconds >= 180 &&
+            !_state.isRemoved) {
+          _confirmBandRemoved(
+            'no vitals across $_consecutiveFailedPhases consecutive phases (${_activeNoVitalSeconds}s active)',
+          );
+        }
+      }
+    }
+
+    final noPulseAgo = _now().difference(_lastValidPulseTime).inSeconds;
+    debugPrint(
+      '[BandSession][PhaseEnd][${_ts()}] phase=${current.name} hadValid=$_currentPhaseHadValidVital '
+      'pkts=$_phasePacketCount(ok=$_phaseValidCount,bad=$_phaseInvalidCount,wearErr=$_phaseWearErrorCount,busy=$_phaseBusyCount) '
+      'consecPhases=$_consecutiveFailedPhases consecRounds=$_consecutiveFailedRounds wearErrPhases=$_consecutiveWearErrorPhases '
+      'activeNoVital=${_activeNoVitalSeconds}s wallNoPulse=${noPulseAgo}s isRemoved=${_state.isRemoved} '
+      'vitals(hr=${_state.hr},spo2=${_state.spo2},rr=${_state.respiratoryRate},temp=${_state.tempC.toStringAsFixed(1)},bp=${_state.systolic}/${_state.diastolic},stress=${_state.stress})',
+    );
+
+    // Record consistency metrics for completed phase
+    _consistencyTracker.recordPhaseEnd(current.name, hadValidVital: _currentPhaseHadValidVital);
+
+    // Trigger an immediate ingest after each phase completes to persist new values right away
+    if (_state.connectionStatus == BleConnectionStatus.connected) {
+      try {
+        await onIngest(_state);
+      } catch (e) {
+        debugPrint('[BandSession][${_ts()}] ⚠️ Ingest error post-phase: $e');
+      }
+    }
+
+    _currentPhaseIndex++;
+    _isFinishingPhase = false;
+    _runNextPhase();
+  }
+
   void _onRoundCompleted() async {
-    final now = DateTime.now();
+    final now = _now();
 
     // Mark scheduled timestamps for the parameters that were evaluated in this round
     if (_activePhases.any((p) => p.name == 'Temperature')) {
@@ -1012,6 +1309,20 @@ class BandSessionService {
     }
     if (_activePhases.any((p) => p.name == 'Blood Pressure')) {
       _lastBpScheduledTime = now;
+    }
+
+    final hadPulsatilePhase = _activePhases.any((p) => p.name != 'Temperature');
+    if (hadPulsatilePhase && !profileConfig.isHospital) {
+      if (_currentRoundHadValidVital) {
+        _consecutiveFailedRounds = 0;
+      } else {
+        _consecutiveFailedRounds++;
+        if (_consecutiveFailedRounds >= 2 && !_state.isRemoved) {
+          _confirmBandRemoved(
+            'no vitals across $_consecutiveFailedRounds consecutive rounds ($_consecutiveFailedPhases phases, ${_activeNoVitalSeconds}s active)',
+          );
+        }
+      }
     }
 
     _consistencyTracker.recordCycleCompleted(
@@ -1038,17 +1349,21 @@ class BandSessionService {
       await Future.delayed(const Duration(milliseconds: 600));
       _startNextRound();
     } else {
-      // Consumer mode: Enter low-power Standby mode
+      // Consumer mode: Enter Standby mode (short 60s verification/re-wear check if suspect or Off-Wrist)
       _isStandby = true;
       final elapsed = now.difference(_roundStartTime);
       final targetInterval = scheduleDurations.hrInterval; // 10 minutes
       final remaining = targetInterval - elapsed;
-      final restDuration = remaining.isNegative ? const Duration(seconds: 5) : remaining;
-      final nextCheckMinutes = (restDuration.inSeconds / 60).ceil();
+      final restDuration = (_state.isRemoved || _consecutiveFailedRounds > 0)
+          ? const Duration(seconds: 60)
+          : (remaining.isNegative ? const Duration(seconds: 5) : remaining);
+      final nextCheckLabel = restDuration.inSeconds >= 90
+          ? '${(restDuration.inSeconds / 60).ceil()}m'
+          : '${restDuration.inSeconds}s';
 
-      debugPrint('[BandSession] 💤 Round finished in ${elapsed.inSeconds}s. Standby for ${restDuration.inSeconds}s (Next check in ${nextCheckMinutes}m) to maximize battery.');
+      debugPrint('[BandSession][${_ts()}] 💤 Round finished in ${elapsed.inSeconds}s. Standby for ${restDuration.inSeconds}s (Next check in $nextCheckLabel)');
       _emit(_state.copyWith(
-        activePhase: 'Standby (Next check in ${nextCheckMinutes}m)',
+        activePhase: 'Standby (Next check in $nextCheckLabel)',
       ));
 
       _schedulerTimer?.cancel();
@@ -1073,8 +1388,8 @@ class BandSessionService {
   void _handleDisconnect() {
     _watchdogTimer?.cancel();
     _watchdogTimer = null;
-    _wearErrorConfirmTimer?.cancel();
-    _wearErrorConfirmTimer = null;
+    _earlyCompleteTimer?.cancel();
+    _earlyCompleteTimer = null;
     _baselineTimer?.cancel();
     _baselineTimer = null;
     _hrIngestTimer?.cancel();
@@ -1084,14 +1399,19 @@ class BandSessionService {
     _bpMeasureTimer?.cancel();
     _bpMeasureTimer = null;
     _isStandby = false;
+    _isFinishingPhase = false;
     _isInitialCycle = true;
     _activePhases.clear();
     _currentPhaseIndex = 0;
+    _resetOffWristTracking();
     if (_historyReadCompleter != null && !_historyReadCompleter!.isCompleted) {
       _historyReadCompleter!.complete();
     }
     _historyReadCompleter = null;
-    _emit(_state.copyWith(connectionStatus: BleConnectionStatus.disconnected));
+    _emit(_state.copyWith(
+      connectionStatus: BleConnectionStatus.disconnected,
+      isRemoved: false,
+    ));
   }
 
   Future<void> startEcgMeasurement() async {
@@ -1099,6 +1419,10 @@ class BandSessionService {
 
     debugPrint('[BandSession] ⚡ Starting ECG Measurement - Pausing routine vitals rotation');
     _schedulerTimer?.cancel();
+    _schedulerTimer = null;
+    _earlyCompleteTimer?.cancel();
+    _earlyCompleteTimer = null;
+    _isFinishingPhase = false;
     try {
       await _sdk.stopDetectSPO2();
       await _sdk.stopDetectBP();
@@ -1241,7 +1565,13 @@ class BandSessionService {
       stress: _state.stress ?? latestStress,
       isRemoved: false,
     ));
-    debugPrint('[BandSession] 💡 Seeded vitals from history: BP=${latestSys ?? "--"}/${latestDia ?? "--"}, RR=${latestRr ?? "--"} rpm, Temp=${latestTemp ?? "--"}°C');
+    if (latestSys != null || latestRr != null || latestTemp != null || latestSpo2 != null || latestHr != null) {
+      debugPrint(
+        '[BandSession][${_ts()}] 💡 Seeded from history: HR=${latestHr ?? "--"} SpO2=${latestSpo2 ?? "--"} '
+        'BP=${latestSys ?? "--"}/${latestDia ?? "--"} RR=${latestRr ?? "--"} '
+        'Temp=${latestTemp != null ? latestTemp.toStringAsFixed(1) : "--"}°C',
+      );
+    }
   }
 
   void dispose() {

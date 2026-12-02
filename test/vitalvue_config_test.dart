@@ -58,5 +58,17 @@ void main() {
       expect(VitalVueProfileConfig.current.isConsumer, isTrue);
       expect(VitalVueProfileConfig.current.isHospital, isFalse);
     });
+
+    test('Detection windows cover Veepoo hardware warm-up & completion times', () {
+      for (final config in [
+        VitalVueProfileConfig.hospitalRpm(),
+        VitalVueProfileConfig.consumer(),
+      ]) {
+        expect(config.hrDetectionDuration.inSeconds, greaterThanOrEqualTo(40));
+        expect(config.spo2DetectionDuration.inSeconds, greaterThanOrEqualTo(40));
+        expect(config.bpDetectionDuration.inSeconds, greaterThanOrEqualTo(60));
+        expect(config.stressDetectionDuration.inSeconds, greaterThanOrEqualTo(55));
+      }
+    });
   });
 }

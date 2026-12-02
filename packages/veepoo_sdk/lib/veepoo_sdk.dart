@@ -140,6 +140,10 @@ class VeepooSdk {
     await _channel.invokeMethod<void>('readCheckWear');
   }
 
+  Future<void> setCheckWear({required bool isOpen}) async {
+    await _channel.invokeMethod<void>('setCheckWear', {'isOpen': isOpen});
+  }
+
   Future<bool> isBreathSupported() async {
     final supported = await _channel.invokeMethod<bool>('isBreathSupported');
     return supported ?? false;
