@@ -16,13 +16,7 @@ import 'cloud/patients_repository.dart';
 import 'cloud/vitals_sse_service.dart';
 import 'ui/pages/login_page.dart';
 import 'ui/pages/staff_dashboard_page.dart';
-import 'ui/pages/band_monitor_page.dart';
 import 'background/background_service.dart';
-import 'bloc/band_monitor_bloc.dart';
-import 'bloc/band_monitor_event.dart';
-import 'cloud/band_vitals_api.dart';
-import 'package:veepoo_sdk/veepoo_sdk.dart';
-import 'protocol/veepoo_protocol.dart';
 
 // ── Configuration — edit these or pass via --dart-define ─────────────────────
 const _kDefaultSentryDsn =
@@ -30,15 +24,6 @@ const _kDefaultSentryDsn =
 const _kApiBaseUrl = String.fromEnvironment(
   'BAND_API_URL',
   defaultValue: 'https://vitalvue-api.genesysailabs.com',
-);
-const _kPatientId = int.fromEnvironment('PATIENT_ID', defaultValue: 118);
-const _kDeviceId = String.fromEnvironment('DEVICE_ID', defaultValue: 'gband-dev-01');
-const _kPersonalInfo = PersonalInfo(
-  sex: 1,
-  age: 30,
-  heightCm: 175,
-  weightKg: 70,
-  stepLengthCm: 70,
 );
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -51,18 +36,6 @@ void main() async {
     statusBarColor: Colors.transparent,
     statusBarIconBrightness: Brightness.dark,
   ));
-
-  VeepooSdk.onError = (error, stack, {action, context}) {
-    Sentry.captureException(
-      error,
-      stackTrace: stack,
-      withScope: (scope) {
-        scope.setTag('isolate', 'main');
-        if (action != null) scope.setTag('action', action);
-        if (context != null) scope.setContexts('veepoo', context);
-      },
-    );
-  };
 
   await SentryFlutter.init(
     (options) {
@@ -98,8 +71,6 @@ class _GBandMonitorAppState extends State<GBandMonitorApp> {
   late final VitalsSseService _sseService;
   late final PatientsRepository _patientsRepo;
   late final PatientsBloc _patientsBloc;
-  late final BandVitalsApi _vitalsApi;
-  late final BandMonitorBloc _bandBloc;
 
   @override
   void initState() {
@@ -120,18 +91,6 @@ class _GBandMonitorAppState extends State<GBandMonitorApp> {
       baseUrl: _kApiBaseUrl,
       authInterceptor: _authInterceptor,
     );
-    
-    _vitalsApi = BandVitalsApi(
-      baseUrl: _kApiBaseUrl,
-      authInterceptor: _authInterceptor,
-    );
-
-    _bandBloc = BandMonitorBloc(
-      vitalsApi: _vitalsApi,
-      patientId: _kPatientId,
-      deviceId: _kDeviceId,
-      personalInfo: _kPersonalInfo,
-    );
     _sseService = VitalsSseService(
       baseUrl: _kApiBaseUrl,
       tokenStore: _tokenStore,
@@ -148,7 +107,6 @@ class _GBandMonitorAppState extends State<GBandMonitorApp> {
   @override
   void dispose() {
     _authBloc.close();
-    _bandBloc.close();
     _patientsBloc.close();
     super.dispose();
   }
@@ -162,41 +120,21 @@ class _GBandMonitorAppState extends State<GBandMonitorApp> {
       child: MultiBlocProvider(
         providers: [
           BlocProvider.value(value: _authBloc),
-          BlocProvider.value(value: _bandBloc),
           BlocProvider.value(value: _patientsBloc),
         ],
         child: MaterialApp(
-          title: 'G Band Monitor',
+          title: 'VitalVue Staff',
           debugShowCheckedModeBanner: false,
           theme: _buildTheme(),
           home: BlocConsumer<AuthBloc, AuthState>(
             listener: (context, state) {
-              if (state is AuthAuthenticated) {
-                final p = state.profile;
-                if (p.isPatient) {
-                  context.read<BandMonitorBloc>().add(UpdateBandContext(
-                        patientId: p.id,
-                        personalInfo: PersonalInfo(
-                          sex: (p.gender ?? 'Male').toLowerCase().startsWith('m')
-                              ? 1
-                              : 0,
-                          age: p.age ?? 30,
-                          heightCm: p.height ?? 170,
-                          weightKg: p.weight ?? 70,
-                          stepLengthCm: ((p.height ?? 170) * 0.415).round(),
-                        ),
-                      ));
-                }
-              } else if (state is AuthUnauthenticated) {
-                context.read<BandMonitorBloc>().add(const DisconnectBand());
+              if (state is AuthUnauthenticated) {
                 context.read<PatientsBloc>().add(const StopPatients());
               }
             },
             builder: (context, state) {
               if (state is AuthAuthenticated) {
-                return state.profile.isPatient
-                    ? const BandMonitorPage()
-                    : const StaffDashboardPage();
+                return const StaffDashboardPage();
               }
               return switch (state) {
                 AuthInitial() => const _SplashScreen(),

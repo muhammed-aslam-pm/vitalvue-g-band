@@ -9,7 +9,6 @@ import 'package:google_fonts/google_fonts.dart';
 import '../../bloc/auth_bloc.dart';
 import '../../bloc/auth_event.dart';
 import '../../bloc/auth_state.dart';
-import 'register_patient_page.dart';
 
 class LoginPage extends StatefulWidget {
   const LoginPage({super.key});
@@ -110,7 +109,7 @@ class _LoginPageState extends State<LoginPage> {
             .fadeIn(duration: 400.ms),
         const SizedBox(height: 20),
         Text(
-          'VitalVue Consumer',
+          'VitalVue Staff',
           style: GoogleFonts.inter(
             color: Theme.of(context).colorScheme.onSurface,
             fontSize: 28,
@@ -218,27 +217,6 @@ class _LoginPageState extends State<LoginPage> {
           icon: Icons.send_rounded,
           isLoading: isLoading,
           onPressed: () => _submitUserId(context),
-        ),
-        const SizedBox(height: 16),
-        TextButton.icon(
-          onPressed: () {
-            Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) => const RegisterPatientPage(),
-              ),
-            );
-          },
-          icon: Icon(Icons.person_add_rounded, size: 18, color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.7)),
-          label: Text(
-            'Register Patient',
-            style: TextStyle(color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.7), fontSize: 14),
-          ),
-          style: TextButton.styleFrom(
-            padding: const EdgeInsets.symmetric(vertical: 16),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(14),
-            ),
-          ),
         ),
       ],
     );

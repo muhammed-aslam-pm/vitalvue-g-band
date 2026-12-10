@@ -43,6 +43,12 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
     if (hasToken && token != null) {
       try {
         final profile = await _repo.getProfile(token);
+        if (profile.isPatient) {
+          await BackgroundPreferences.clearAll();
+          await _repo.logout();
+          emit(const AuthUnauthenticated());
+          return;
+        }
         await BackgroundPreferences.saveProfile(profile);
         Sentry.configureScope((scope) => scope.setUser(SentryUser(id: profile.id.toString())));
         emit(AuthAuthenticated(profile));
@@ -85,6 +91,15 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
       if (token == null) throw const AuthException('Token missing after login');
       
       final profile = await _repo.getProfile(token);
+      if (profile.isPatient) {
+        await BackgroundPreferences.clearAll();
+        await _repo.logout();
+        emit(const AuthError(
+          message: 'This app is for staff only. Patient accounts cannot log in here.',
+          previousState: AuthUnauthenticated(),
+        ));
+        return;
+      }
       await BackgroundPreferences.saveProfile(profile);
       Sentry.configureScope((scope) => scope.setUser(SentryUser(id: profile.id.toString())));
       emit(AuthAuthenticated(profile));

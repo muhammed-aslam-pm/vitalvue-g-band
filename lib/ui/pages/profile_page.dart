@@ -19,7 +19,6 @@ class ProfilePage extends StatefulWidget {
 class _ProfilePageState extends State<ProfilePage> {
   bool _enableTts = true;
   bool _enablePush = true;
-  bool _enableAccidentalDisconnect = false;
 
   @override
   void initState() {
@@ -30,13 +29,10 @@ class _ProfilePageState extends State<ProfilePage> {
   Future<void> _loadSettings() async {
     final tts = await BackgroundPreferences.getEnableTts();
     final push = await BackgroundPreferences.getEnablePush();
-    final accidental =
-        await BackgroundPreferences.getEnableAccidentalDisconnectAlert();
     if (mounted) {
       setState(() {
         _enableTts = tts;
         _enablePush = push;
-        _enableAccidentalDisconnect = accidental;
       });
     }
   }
@@ -48,8 +44,6 @@ class _ProfilePageState extends State<ProfilePage> {
         return 'Doctor';
       case 'nurse':
         return 'Nurse';
-      case 'patient':
-        return 'Patient';
       default:
         return widget.profile.role[0].toUpperCase() + widget.profile.role.substring(1);
     }
@@ -123,63 +117,27 @@ class _ProfilePageState extends State<ProfilePage> {
             ),
             const SizedBox(height: 32),
 
-            // ── Patient sections ──────────────────────────────────────────
-            if (profile.isPatient) ...[
-              _buildSection(
-                title: 'Vitals Basics',
-                children: [
-                  _buildRow('Age', '${profile.age ?? 'N/A'} years'),
-                  _buildRow('Gender', profile.gender ?? 'N/A'),
-                  _buildRow('Height',
-                      profile.height != null ? '${profile.height} cm' : 'N/A'),
-                  _buildRow('Weight',
-                      profile.weight != null ? '${profile.weight} kg' : 'N/A'),
-                  _buildRow('Blood Group', profile.bloodGroup ?? 'N/A'),
-                ],
-              ),
-              const SizedBox(height: 16),
-              _buildSection(
-                title: 'Hospital Context',
-                children: [
-                  _buildRow('Doctor', profile.doctorName ?? 'N/A'),
-                  _buildRow('Department', profile.departmentName ?? 'N/A'),
-                  _buildRow('Ward / Room',
-                      '${profile.wardName ?? '-'} / ${profile.roomNumber ?? '-'}'),
-                ],
-              ),
-              const SizedBox(height: 16),
-              _buildSection(
-                title: 'Contact Information',
-                children: [
-                  _buildRow('Primary Phone', profile.phoneNumber ?? 'N/A'),
-                  _buildRow('Alt Phone', profile.altPhone ?? 'N/A'),
-                ],
-              ),
-            ],
-
             // ── Staff / Doctor / Nurse sections ───────────────────────────
-            if (!profile.isPatient) ...[
-              _buildSection(
-                title: 'Professional Details',
-                children: [
-                  if (profile.specialization != null)
-                    _buildRow('Specialization', profile.specialization!),
-                  if (profile.isOnCall != null)
-                    _buildRow(
-                        'On-Call Status', profile.isOnCall! ? 'On Call' : 'Off Duty'),
-                  if (profile.organizationId != null)
-                    _buildRow('Organisation',
-                        'Org #${profile.organizationId}'),
-                ],
-              ),
-              const SizedBox(height: 16),
-              _buildSection(
-                title: 'Contact Information',
-                children: [
-                  _buildRow('Phone', profile.phoneNumber ?? 'N/A'),
-                ],
-              ),
-            ],
+            _buildSection(
+              title: 'Professional Details',
+              children: [
+                if (profile.specialization != null)
+                  _buildRow('Specialization', profile.specialization!),
+                if (profile.isOnCall != null)
+                  _buildRow(
+                      'On-Call Status', profile.isOnCall! ? 'On Call' : 'Off Duty'),
+                if (profile.organizationId != null)
+                  _buildRow('Organisation',
+                      'Org #${profile.organizationId}'),
+              ],
+            ),
+            const SizedBox(height: 16),
+            _buildSection(
+              title: 'Contact Information',
+              children: [
+                _buildRow('Phone', profile.phoneNumber ?? 'N/A'),
+              ],
+            ),
 
             const SizedBox(height: 16),
             _buildSection(
@@ -238,35 +196,6 @@ class _ProfilePageState extends State<ProfilePage> {
                     onChanged: (val) async {
                       setState(() => _enablePush = val);
                       await BackgroundPreferences.setEnablePush(val);
-                    },
-                  ),
-                ),
-                Material(
-                  color: Colors.transparent,
-                  child: SwitchListTile(
-                    contentPadding: EdgeInsets.zero,
-                    activeThumbColor: const Color(0xFF1A73E8),
-                    title: Text(
-                      'Accidental Disconnection Alert',
-                      style: TextStyle(
-                          color: Theme.of(context).colorScheme.onSurface,
-                          fontSize: 15,
-                          fontWeight: FontWeight.w500),
-                    ),
-                    subtitle: Text(
-                      'Alert, beep sound, and push notification when band disconnects accidentally',
-                      style: TextStyle(
-                          color: Theme.of(context)
-                              .colorScheme
-                              .onSurface
-                              .withValues(alpha: 0.6),
-                          fontSize: 13),
-                    ),
-                    value: _enableAccidentalDisconnect,
-                    onChanged: (val) async {
-                      setState(() => _enableAccidentalDisconnect = val);
-                      await BackgroundPreferences
-                          .setEnableAccidentalDisconnectAlert(val);
                     },
                   ),
                 ),
